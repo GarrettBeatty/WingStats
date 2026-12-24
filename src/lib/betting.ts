@@ -129,6 +129,12 @@ async function tableView(t: TableRow): Promise<TableView> {
   };
 }
 
+/** A bettor's balance without creating them: new bettors read as the starting balance. */
+export async function balanceOf(username: string): Promise<number> {
+  const row = await db().prepare("SELECT balance FROM bettors WHERE username = ?").bind(username).first<{ balance: number }>();
+  return row?.balance ?? START_BALANCE;
+}
+
 /** A bettor's bankroll, creating it on first use. */
 export async function bankroll(username: string): Promise<number> {
   await db()

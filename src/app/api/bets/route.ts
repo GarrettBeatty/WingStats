@@ -1,14 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireBot } from "@/lib/bot-auth";
 import { betErrorResponse } from "@/lib/bet-errors";
-import { bankroll, betsFor, placeBet, standings } from "@/lib/betting";
+import { balanceOf, betsFor, placeBet, standings } from "@/lib/betting";
 
 // GET /api/bets              - Seed standings for everyone who has bet
 // GET /api/bets?username=x   - One bettor's balance and recent bets
 export async function GET(request: NextRequest) {
   try {
     const username = request.nextUrl.searchParams.get("username");
-    if (username) return NextResponse.json({ username, balance: await bankroll(username), bets: await betsFor(username) });
+    if (username) return NextResponse.json({ username, balance: await balanceOf(username), bets: await betsFor(username) });
     return NextResponse.json({ standings: await standings() });
   } catch (error) {
     return betErrorResponse(error, "loading bets");
