@@ -1,12 +1,14 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
 const MAX_PLAYERS = 5;
+const GROUPS = ["Winner", "Player points", "Spreads", "Table", "Props"] as const;
+type Format = "american" | "decimal" | "percent";
 
 interface RosterPlayer {
   name: string;
@@ -15,29 +17,67 @@ interface RosterPlayer {
   provisional: boolean;
 }
 
-interface OddsPlayer extends RosterPlayer {
-  winChance: number;
-  together: { wins: number; averageScore: number } | null;
+interface Selection {
+  id: string;
+  label: string;
+  probability: number;
+  result?: "won" | "lost";
 }
 
-interface OddsData {
-  players: OddsPlayer[];
+interface Market {
+  id: string;
+  group: (typeof GROUPS)[number];
+  title: string;
+  subtitle?: string;
+  selections: Selection[];
+}
+
+interface Board {
+  players: { name: string; rating: number; provisional: boolean; games: number; projected: number; spread: number }[];
+  markets: Market[];
   sameTableGames: number;
-  lastPlayed: string | null;
+  lastSameTableGameId: string | null;
+  graded?: { gameId: string; playedAt: string; scores: { name: string; score: number; isWinner: boolean }[] };
 }
 
-const COLORS = ["var(--chart-1)", "var(--chart-2)", "var(--chart-4)", "var(--chart-3)", "var(--chart-5)"];
+interface Leg {
+  marketId: string;
+  marketTitle: string;
+  selection: Selection;
+}
 
-function MatchupOdds() {
+const clamp = (p: number) => Math.min(Math.max(p, 0.01), 0.99);
+
+function formatOdds(p: number, format: Format) {
+  if (format === "percent") return `${(p * 100).toFixed(p < 0.1 ? 1 : 0)}%`;
+  if (format === "decimal") return (1 / clamp(p)).toFixed(2);
+  const q = clamp(p);
+  return q >= 0.5 ? `-${Math.round((100 * q) / (1 - q))}` : `+${Math.round((100 * (1 - q)) / q)}`;
+}
+
+/** American odds for long shots can run past what a 1% floor allows; show combined parlay odds unclamped. */
+function formatParlay(p: number, format: Format) {
+  if (format === "percent") return `${(p * 100).toFixed(p < 0.01 ? 2 : 1)}%`;
+  if (format === "decimal") return (1 / p).toFixed(2);
+  return p >= 0.5 ? `-${Math.round((100 * p) / (1 - p))}` : `+${Math.round((100 * (1 - p)) / p).toLocaleString()}`;
+}
+
+const day = (iso: string) => new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+
+function Sportsbook() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
+  const gameId = searchParams.get("game");
   const selected = (searchParams.get("players") ?? "").split(",").filter(Boolean);
-  const key = selected.join(",");
+  const query = gameId ? `game=${encodeURIComponent(gameId)}` : `players=${encodeURIComponent(selected.join(","))}`;
+  const ready = !!gameId || selected.length >= 2;
 
   const [roster, setRoster] = useState<RosterPlayer[]>([]);
   const [showAll, setShowAll] = useState(false);
-  const [result, setResult] = useState<{ key: string; data: OddsData | null; error: string | null } | null>(null);
+  const [format, setFormat] = useState<Format>("american");
+  const [result, setResult] = useState<{ query: string; board: Board | null; error: string | null } | null>(null);
+  const [slip, setSlip] = useState<{ query: string; legs: Leg[] }>({ query: "", legs: [] });
 
   useEffect(() => {
     fetch("/api/ratings")
@@ -47,197 +87,378 @@ function MatchupOdds() {
   }, []);
 
   useEffect(() => {
-    if (selected.length < 2) return;
+    if (!ready) return;
     let cancelled = false;
-    fetch(`/api/odds?players=${encodeURIComponent(key)}`)
+    fetch(`/api/board?${query}`)
       .then(async (r) => {
-        const body = (await r.json()) as OddsData & { error?: string };
-        if (!r.ok) throw new Error(body.error ?? "Failed to compute odds");
+        const body = (await r.json()) as Board & { error?: string };
+        if (!r.ok) throw new Error(body.error ?? "Failed to load the board");
         return body;
       })
-      .then((d) => !cancelled && setResult({ key, data: d, error: null }))
-      .catch((e: Error) => !cancelled && setResult({ key, data: null, error: e.message }));
+      .then((b) => !cancelled && setResult({ query, board: b, error: null }))
+      .catch((e: Error) => !cancelled && setResult({ query, board: null, error: e.message }));
     return () => {
       cancelled = true;
     };
-    // `selected` is derived from `key`
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
+  }, [query, ready]);
 
-  const current = selected.length >= 2 && result?.key === key ? result : null;
+  const current = ready && result?.query === query ? result : null;
+  const board = current?.board ?? null;
+  // A new table starts a fresh slip.
+  const legs = slip.query === query ? slip.legs : [];
 
-  const toggle = (name: string) => {
-    const isOn = selected.includes(name);
-    if (!isOn && selected.length >= MAX_PLAYERS) return;
-    const next = isOn ? selected.filter((n) => n !== name) : [...selected, name];
+  const toggleLeg = (market: Market, selection: Selection) =>
+    setSlip((prev) => {
+      const prevLegs = prev.query === query ? prev.legs : [];
+      const rest = prevLegs.filter((l) => l.marketId !== market.id); // one pick per market
+      const already = prevLegs.some((l) => l.selection.id === selection.id);
+      return { query, legs: already ? rest : [...rest, { marketId: market.id, marketTitle: market.title, selection }] };
+    });
+
+  const seat = (name: string) => {
+    const on = selected.includes(name);
+    if (!on && selected.length >= MAX_PLAYERS) return;
+    const next = on ? selected.filter((n) => n !== name) : [...selected, name];
     router.replace(next.length ? `${pathname}?players=${next.map(encodeURIComponent).join(",")}` : pathname, { scroll: false });
   };
 
-  // Regulars first; occasional players behind "show everyone".
   const regulars = roster.filter((p) => !p.provisional);
   const visible = showAll ? roster : regulars.concat(roster.filter((p) => p.provisional && selected.includes(p.name)));
   const hidden = roster.length - visible.length;
-  const colorOf = (name: string) => COLORS[Math.max(selected.indexOf(name), 0) % COLORS.length];
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-3xl font-bold tracking-tight">Matchup Odds</h1>
-        <p className="text-muted-foreground">Who&apos;s playing tonight? Pick 2–5 players to see each one&apos;s chance to win.</p>
+    <div className="space-y-6 pb-24 lg:pb-0">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-3xl font-bold tracking-tight">Sportsbook</h1>
+          <p className="text-muted-foreground">
+            Fair odds for tonight&apos;s table, no house edge. Bragging rights only.
+          </p>
+        </div>
+        <div className="inline-flex rounded-md border p-0.5 text-sm" role="group" aria-label="Odds format">
+          {(
+            [
+              ["american", "+150"],
+              ["decimal", "2.50"],
+              ["percent", "40%"],
+            ] as const
+          ).map(([f, sample]) => (
+            <button
+              key={f}
+              type="button"
+              onClick={() => setFormat(f)}
+              aria-pressed={format === f}
+              title={f === "american" ? "American odds" : f === "decimal" ? "Decimal odds" : "Probability"}
+              className={cn("rounded px-2.5 py-1 tabular-nums", format === f ? "bg-primary text-primary-foreground" : "hover:bg-muted")}
+            >
+              {sample}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <Card>
-        <CardContent className="space-y-3 pt-6">
-          <div className="flex flex-wrap gap-2">
-            {visible.map((p) => {
-              const on = selected.includes(p.name);
-              const full = !on && selected.length >= MAX_PLAYERS;
-              return (
-                <button
-                  key={p.name}
-                  type="button"
-                  onClick={() => toggle(p.name)}
-                  disabled={full}
-                  aria-pressed={on}
-                  className={cn(
-                    "rounded-full border px-3 py-1.5 text-sm transition-colors",
-                    on ? "border-transparent font-medium text-white" : "hover:bg-muted",
-                    full && "cursor-not-allowed opacity-40",
-                  )}
-                  style={on ? { background: colorOf(p.name) } : undefined}
-                >
-                  {p.name}
-                  <span className={cn("ml-1.5 text-xs", on ? "text-white/80" : "text-muted-foreground")}>{p.rating}</span>
+      {gameId ? (
+        board?.graded && (
+          <Card className="border-emerald-300 dark:border-emerald-800">
+            <CardHeader>
+              <CardTitle>Graded: the {day(board.graded.playedAt)} game</CardTitle>
+              <CardDescription>
+                The board as it stood before this game, with every line settled against the real scores.{" "}
+                <Link href={`/odds?players=${board.players.map((p) => encodeURIComponent(p.name)).join(",")}`} className="underline">
+                  Tonight&apos;s board for this table →
+                </Link>
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap gap-2">
+              {[...board.graded.scores]
+                .sort((a, b) => b.score - a.score)
+                .map((s) => (
+                  <Link key={s.name} href={`/games/${board.graded!.gameId}`} className="rounded-full border px-3 py-1 text-sm hover:bg-muted">
+                    {s.isWinner && "🏆 "}
+                    <span className="font-medium">{s.name}</span> {s.score}
+                  </Link>
+                ))}
+            </CardContent>
+          </Card>
+        )
+      ) : (
+        <Card>
+          <CardContent className="space-y-3 pt-6">
+            <div className="flex flex-wrap gap-2">
+              {visible.map((p) => {
+                const on = selected.includes(p.name);
+                const full = !on && selected.length >= MAX_PLAYERS;
+                return (
+                  <button
+                    key={p.name}
+                    type="button"
+                    onClick={() => seat(p.name)}
+                    disabled={full}
+                    aria-pressed={on}
+                    className={cn(
+                      "rounded-full border px-3 py-1.5 text-sm transition-colors",
+                      on ? "border-primary bg-primary font-medium text-primary-foreground" : "hover:bg-muted",
+                      full && "cursor-not-allowed opacity-40",
+                    )}
+                  >
+                    {p.name}
+                    <span className={cn("ml-1.5 text-xs", on ? "opacity-70" : "text-muted-foreground")}>{p.rating}</span>
+                  </button>
+                );
+              })}
+              {hidden > 0 && (
+                <button type="button" onClick={() => setShowAll(true)} className="px-2 text-sm text-muted-foreground hover:underline">
+                  + {hidden} occasional {hidden === 1 ? "player" : "players"}
                 </button>
-              );
-            })}
-            {hidden > 0 && (
-              <button type="button" onClick={() => setShowAll(true)} className="px-2 text-sm text-muted-foreground hover:underline">
-                + {hidden} occasional {hidden === 1 ? "player" : "players"}
-              </button>
-            )}
-          </div>
-          <p className="text-xs text-muted-foreground">
-            {selected.length < 2
-              ? "Tap players to seat them."
-              : selected.length >= MAX_PLAYERS
-                ? "Table's full: Wingspan seats 5."
-                : `${selected.length} seated.`}
-          </p>
-        </CardContent>
-      </Card>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {selected.length < 2
+                ? "Who's playing tonight? Tap 2–5 players to open the board."
+                : selected.length >= MAX_PLAYERS
+                  ? "Table's full: Wingspan seats 5."
+                  : `${selected.length} seated.`}
+              {board && board.sameTableGames > 0 && board.lastSameTableGameId && (
+                <>
+                  {" "}
+                  This table has played {board.sameTableGames} {board.sameTableGames === 1 ? "time" : "times"}.{" "}
+                  <Link href={`/odds?game=${board.lastSameTableGameId}`} className="underline">
+                    See how the board did last time →
+                  </Link>
+                </>
+              )}
+            </p>
+          </CardContent>
+        </Card>
+      )}
 
       {current?.error && <p className="text-red-500">{current.error}</p>}
-      {selected.length >= 2 && !current && <p className="text-muted-foreground">Crunching the numbers...</p>}
-      {current?.data && <OddsResult data={current.data} colorOf={colorOf} />}
+      {ready && !current && <p className="text-muted-foreground">Setting the lines...</p>}
+
+      {board && (
+        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
+          <div className="space-y-8">
+            <ProjectionStrip board={board} />
+            {GROUPS.map((group) => {
+              const markets = board.markets.filter((m) => m.group === group);
+              if (markets.length === 0) return null;
+              return (
+                <section key={group} className="space-y-3">
+                  <h2 className="text-lg font-semibold">{group}</h2>
+                  <div className={cn("grid gap-3", group === "Winner" ? "" : "xl:grid-cols-2")}>
+                    {markets.map((m) => (
+                      <MarketCard
+                        key={m.id}
+                        market={m}
+                        format={format}
+                        picked={legs.find((l) => l.marketId === m.id)?.selection.id}
+                        onPick={(s) => toggleLeg(m, s)}
+                      />
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
+            <p className="text-xs text-muted-foreground">
+              How the lines are set: the winner market uses Elo ratings, like the rest of the site. Points markets simulate the
+              table 20,000 times from each player&apos;s last 30 games, adjusted for table size (bigger tables score lower).
+              Lines sit near 50/50, and odds carry no house edge.
+            </p>
+          </div>
+          <BetSlip legs={legs} format={format} graded={!!board.graded} onRemove={(id) => setSlip({ query, legs: legs.filter((l) => l.selection.id !== id) })} onClear={() => setSlip({ query, legs: [] })} />
+        </div>
+      )}
     </div>
   );
 }
 
-function OddsResult({ data, colorOf }: { data: OddsData; colorOf: (name: string) => string }) {
-  const [fav, ...rest] = data.players;
-  const evenOdds = 100 / data.players.length;
-  const anyProvisional = data.players.some((p) => p.provisional);
-  const h2hHref =
-    data.players.length === 2
-      ? `/h2h?a=${encodeURIComponent(data.players[0].name)}&b=${encodeURIComponent(data.players[1].name)}`
-      : null;
+function ProjectionStrip({ board }: { board: Board }) {
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {board.players.map((p) => (
+        <div key={p.name} className="rounded-lg border p-3">
+          <Link href={`/players/${encodeURIComponent(p.name)}`} className="block truncate font-medium hover:underline">
+            {p.name}
+          </Link>
+          <p className="text-xs text-muted-foreground">
+            {p.games === 0 ? "no games yet" : `${p.rating}${p.provisional ? "?" : ""} rating`} · projects{" "}
+            <span className="font-medium text-foreground">{Math.round(p.projected)}</span> ± {Math.round(p.spread)}
+          </p>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function MarketCard({
+  market,
+  format,
+  picked,
+  onPick,
+}: {
+  market: Market;
+  format: Format;
+  picked?: string;
+  onPick: (s: Selection) => void;
+}) {
+  const many = market.selections.length > 2;
+  return (
+    <Card className="gap-0 py-0">
+      <div className="px-4 pt-3">
+        <p className="truncate text-sm font-medium">{market.title}</p>
+        {market.subtitle && <p className="truncate text-xs text-muted-foreground">{market.subtitle}</p>}
+      </div>
+      <div className={cn("grid gap-2 p-3", many ? "grid-cols-1 sm:grid-cols-2 2xl:grid-cols-3" : "grid-cols-2")}>
+        {market.selections.map((s) => {
+          const on = picked === s.id;
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => onPick(s)}
+              aria-pressed={on}
+              className={cn(
+                "flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-sm transition-colors",
+                on ? "border-primary bg-primary text-primary-foreground" : "hover:bg-muted",
+                s.result === "won" && !on && "border-emerald-500 bg-emerald-50 dark:bg-emerald-950",
+                s.result === "lost" && !on && "opacity-50",
+              )}
+            >
+              <span className="min-w-0 truncate">
+                {s.result === "won" && "✓ "}
+                {s.label}
+              </span>
+              <span className="shrink-0 font-mono font-semibold tabular-nums">{formatOdds(s.probability, format)}</span>
+            </button>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+function BetSlip({
+  legs,
+  format,
+  graded,
+  onRemove,
+  onClear,
+}: {
+  legs: Leg[];
+  format: Format;
+  graded: boolean;
+  onRemove: (selectionId: string) => void;
+  onClear: () => void;
+}) {
+  const [stake, setStake] = useState(10);
+  const [open, setOpen] = useState(false);
+  const probability = useMemo(() => legs.reduce((p, l) => p * clamp(l.selection.probability), 1), [legs]);
+  const payout = legs.length ? stake / probability : 0;
+  const hit = graded && legs.length > 0 ? legs.every((l) => l.selection.result === "won") : null;
+
+  const body = (
+    <div className="space-y-3">
+      {legs.length === 0 ? (
+        <p className="text-sm text-muted-foreground">Tap any odds to add a pick. Add more to build a parlay.</p>
+      ) : (
+        <>
+          <ul className="space-y-2">
+            {legs.map((l) => (
+              <li key={l.selection.id} className="flex items-start justify-between gap-2 text-sm">
+                <div className="min-w-0">
+                  <p className="truncate font-medium">
+                    {l.selection.result === "won" && <span className="text-emerald-600">✓ </span>}
+                    {l.selection.result === "lost" && <span className="text-rose-600">✗ </span>}
+                    {l.selection.label}
+                  </p>
+                  <p className="truncate text-xs text-muted-foreground">{l.marketTitle}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-2">
+                  <span className="font-mono tabular-nums">{formatOdds(l.selection.probability, format)}</span>
+                  <button type="button" onClick={() => onRemove(l.selection.id)} className="text-muted-foreground hover:text-foreground" aria-label={`Remove ${l.selection.label}`}>
+                    ✕
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+          <div className="space-y-2 border-t pt-3 text-sm">
+            <div className="flex justify-between">
+              <span>{legs.length === 1 ? "Single" : `${legs.length}-leg parlay`}</span>
+              <span className="font-mono font-semibold tabular-nums">{formatParlay(probability, format)}</span>
+            </div>
+            <label className="flex items-center justify-between gap-2">
+              <span>Stake (seeds)</span>
+              <input
+                type="number"
+                min={1}
+                value={stake}
+                onChange={(e) => setStake(Math.max(1, Number(e.target.value) || 1))}
+                className="h-8 w-20 rounded-md border bg-background px-2 text-right tabular-nums"
+              />
+            </label>
+            <div className="flex justify-between font-semibold">
+              <span>Pays</span>
+              <span className="tabular-nums">{Math.round(payout).toLocaleString()} seeds</span>
+            </div>
+            {hit !== null && (
+              <p className={cn("rounded-md px-2 py-1 text-center font-semibold", hit ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200" : "bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-200")}>
+                {hit ? `Cashed! +${Math.round(payout - stake).toLocaleString()} seeds` : "Busted"}
+              </p>
+            )}
+            {legs.length > 1 && (
+              <p className="text-xs text-muted-foreground">
+                Parlay odds multiply the legs as if they were independent. Picks from the same game often aren&apos;t (a high
+                table total and a 150+ score tend to come together).
+              </p>
+            )}
+            <button type="button" onClick={onClear} className="text-xs text-muted-foreground underline">
+              Clear slip
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
 
   return (
     <>
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            {fav.name} is the favorite at {fav.winChance}%
-          </CardTitle>
-          <CardDescription>
-            {rest.length === 1
-              ? `${rest[0].name} wins about ${Math.round(rest[0].winChance / 10)} in 10.`
-              : `An even split would be ${Math.round(evenOdds)}% each.`}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex h-4 overflow-hidden rounded-full" role="img" aria-label={data.players.map((p) => `${p.name} ${p.winChance}%`).join(", ")}>
-            {data.players.map((p) => (
-              <div key={p.name} style={{ width: `${p.winChance}%`, background: colorOf(p.name) }} />
-            ))}
-          </div>
+      {/* Desktop: sticky sidebar */}
+      <aside className="hidden lg:block">
+        <Card className="sticky top-20">
+          <CardHeader>
+            <CardTitle>Bet slip</CardTitle>
+          </CardHeader>
+          <CardContent>{body}</CardContent>
+        </Card>
+      </aside>
 
-          <div className="space-y-3">
-            {data.players.map((p) => (
-              <div key={p.name} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1">
-                <div className="flex min-w-0 items-center gap-2">
-                  <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: colorOf(p.name) }} />
-                  <Link href={`/players/${encodeURIComponent(p.name)}`} className="truncate font-medium hover:underline">
-                    {p.name}
-                  </Link>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {p.rating}
-                    {p.provisional && "?"}
-                  </span>
-                </div>
-                <span className="text-2xl font-bold tabular-nums">{p.winChance}%</span>
-              </div>
-            ))}
-          </div>
-
-          {anyProvisional && (
-            <p className="text-xs text-muted-foreground">
-              ? = fewer than 10 games, so that rating is still settling and the odds are rougher.
-            </p>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>This exact table</CardTitle>
-          <CardDescription>
-            {data.sameTableGames === 0
-              ? "These players haven't played a game with exactly this lineup yet."
-              : `Played ${data.sameTableGames} ${data.sameTableGames === 1 ? "time" : "times"}, most recently ${new Date(data.lastPlayed!).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}.`}
-          </CardDescription>
-        </CardHeader>
-        {data.sameTableGames > 0 && (
-          <CardContent>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {data.players.map((p) => (
-                <div key={p.name} className="rounded-lg border p-3">
-                  <p className="truncate text-sm font-medium">{p.name}</p>
-                  <p className="text-xl font-bold tabular-nums">
-                    {p.together!.wins} <span className="text-sm font-normal text-muted-foreground">{p.together!.wins === 1 ? "win" : "wins"}</span>
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {Math.round((p.together!.wins / data.sameTableGames) * 100)}% actual vs {p.winChance}% predicted · avg {p.together!.averageScore}
-                  </p>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        )}
-      </Card>
-
-      <p className="text-xs text-muted-foreground">
-        Odds come from Elo ratings: each player&apos;s chance is their share of the table&apos;s combined strength, so
-        the gap between ratings matters, not just the order.
-        {h2hHref && (
-          <>
-            {" "}
-            <Link href={h2hHref} className="underline">
-              See their full head-to-head →
-            </Link>
-          </>
-        )}
-      </p>
+      {/* Mobile: bar pinned to the bottom that opens the slip */}
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t bg-background lg:hidden">
+        {open && <div className="max-h-[60vh] overflow-y-auto p-4">{body}</div>}
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className="flex w-full items-center justify-between px-4 py-3 text-sm font-medium"
+          aria-expanded={open}
+        >
+          <span>
+            Bet slip{legs.length > 0 && ` · ${legs.length} ${legs.length === 1 ? "pick" : "picks"}`}
+          </span>
+          <span className="font-mono tabular-nums">
+            {legs.length > 0 ? formatParlay(probability, format) : ""} {open ? "▾" : "▴"}
+          </span>
+        </button>
+      </div>
     </>
   );
 }
 
 // useSearchParams needs a Suspense boundary when the page is rendered on the server.
-export default function MatchupOddsPage() {
+export default function SportsbookPage() {
   return (
     <Suspense fallback={<p className="text-muted-foreground">Loading...</p>}>
-      <MatchupOdds />
+      <Sportsbook />
     </Suspense>
   );
 }

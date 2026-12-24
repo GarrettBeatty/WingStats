@@ -189,6 +189,11 @@ function GameDetail() {
               <Users className="h-4 w-4" />
               {game.playerCount} players
             </span>
+            {!isEditing && game.players.filter((p) => p.totalScore > 0).length >= 2 && (
+              <Link href={`/odds?game=${game.id}`} className="underline hover:text-foreground">
+                How the odds board did →
+              </Link>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-2">

@@ -543,7 +543,9 @@ async def odds_command(
             else:
                 note = f"{p['rating']}{'?' if p['provisional'] else ''}"
             prefix = medals[i] if i < len(medals) else "▫️"
-            lines.append(f"{prefix} **{p['name']}** `{bar}` **{p['winChance']}%** ({note})")
+            q = min(max(p["winChance"] / 100, 0.01), 0.99)
+            american = f"-{round(100 * q / (1 - q))}" if q >= 0.5 else f"+{round(100 * (1 - q) / q)}"
+            lines.append(f"{prefix} **{p['name']}** `{bar}` **{p['winChance']}%** · {american} ({note})")
 
         fav = players[0]
         embed = discord.Embed(
@@ -563,8 +565,10 @@ async def odds_command(
         else:
             embed.add_field(name="This exact table", value="First time with this lineup!", inline=False)
 
+        footer = "Tap the title for the full betting board"
         if any(p["provisional"] for p in players):
-            embed.set_footer(text="? = under 10 games, so that rating is still settling")
+            footer = "? = under 10 games, so that rating is still settling · " + footer
+        embed.set_footer(text=footer)
 
         page_names = ",".join(quote(p["name"], safe="") for p in players)
         embed.url = f"{SITE_BASE_URL}/odds?players={page_names}"
