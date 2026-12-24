@@ -4,6 +4,8 @@ Allows users to submit Wingspan scorecard screenshots via Discord.
 Tag the bot with an image attachment to parse and record a game.
 """
 
+import sys
+import signal
 import asyncio
 import base64
 import os
@@ -1419,6 +1421,9 @@ def main():
         return
 
     print("Starting WingStats Discord Bot...")
+    # In the container this process is PID 1, which ignores SIGTERM unless it installs a handler.
+    # Without this, Cloudflare waits 15 minutes before force-stopping the old bot on every deploy.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     bot.run(DISCORD_TOKEN)
 
 
