@@ -1,13 +1,15 @@
 import { NextResponse } from "next/server";
-import { getAllGames, getLeaderboard } from "@/lib/dynamodb";
+import { getAllGames, getLeaderboard } from "@/lib/db";
+import { loadPlayerDirectory } from "@/lib/players";
 import { buildRivalryNetwork } from "@/lib/rivalries";
 
 // GET /api/stats - Get dashboard statistics
 export async function GET() {
   try {
-    const [games, leaderboard] = await Promise.all([
+    const [games, leaderboard, dir] = await Promise.all([
       getAllGames(),
       getLeaderboard(),
+      loadPlayerDirectory(),
     ]);
 
     // Calculate overall stats
@@ -74,7 +76,7 @@ export async function GET() {
       categoryAverages,
       recentGames: games.slice(0, 5),
       topPlayers: leaderboard.slice(0, 3),
-      rivalryNetwork: buildRivalryNetwork(games),
+      rivalryNetwork: buildRivalryNetwork(games, dir),
     });
   } catch (error) {
     console.error("Error fetching stats:", error);

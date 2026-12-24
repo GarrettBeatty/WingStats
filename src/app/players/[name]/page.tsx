@@ -60,7 +60,7 @@ export default function PlayerPage() {
           }
           throw new Error("Failed to fetch player data");
         }
-        const playerData = await response.json();
+        const playerData = (await response.json()) as PlayerData;
         setData(playerData);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load player");

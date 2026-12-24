@@ -17,7 +17,7 @@ export default function GamesPage() {
       try {
         const response = await fetch("/api/games?limit=50");
         if (!response.ok) throw new Error("Failed to fetch games");
-        const data = await response.json();
+        const data = (await response.json()) as { games: Game[] };
         setGames(data.games);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load games");

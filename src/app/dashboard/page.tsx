@@ -72,7 +72,7 @@ export default function DashboardPage() {
       try {
         const response = await fetch("/api/stats");
         if (!response.ok) throw new Error("Failed to fetch stats");
-        const data = await response.json();
+        const data = (await response.json()) as StatsData;
         setStats(data);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load stats");

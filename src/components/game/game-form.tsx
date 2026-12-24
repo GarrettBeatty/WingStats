@@ -68,7 +68,7 @@ export function GameForm({
       try {
         const response = await fetch("/api/players/names");
         if (response.ok) {
-          const data = await response.json();
+          const data = (await response.json()) as { wingspanNames?: string[] };
           setPlayerNames(data.wingspanNames || []);
         }
       } catch (error) {

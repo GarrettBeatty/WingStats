@@ -5,6 +5,7 @@ Wraps the ScoreBird library to parse Wingspan score screenshots.
 
 import base64
 import io
+import json
 import os
 from typing import Optional
 from fastapi import FastAPI, HTTPException
@@ -40,6 +41,20 @@ app.add_middleware(
 
 class ParseRequest(BaseModel):
     image: str  # Base64 encoded image (with or without data URL prefix)
+    # Known players in ScoreBird's players.json shape: {discord: {"wingspan name": [...]}}.
+    # Sent by the web app on every request because the container's disk is not persistent.
+    players: Optional[dict] = None
+
+
+PLAYERS_JSON_PATH = os.getenv("PLAYERS_JSON_PATH", "/app/ScoreBird/signups/players.json")
+
+
+def write_players_json(players: dict) -> None:
+    """Replace ScoreBird's player list atomically before parsing."""
+    tmp_path = f"{PLAYERS_JSON_PATH}.tmp"
+    with open(tmp_path, "w") as f:
+        json.dump(players, f)
+    os.replace(tmp_path, PLAYERS_JSON_PATH)
 
 
 class PlayerScore(BaseModel):
@@ -177,6 +192,9 @@ async def parse_scorecard(request: ParseRequest):
     Returns extracted player names, scores, and winners.
     """
     try:
+        if request.players is not None:
+            write_players_json(request.players)
+
         # Decode the image
         image = decode_base64_image(request.image)
 

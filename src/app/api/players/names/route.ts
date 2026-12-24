@@ -1,20 +1,17 @@
 import { NextResponse } from "next/server";
-import { getAllWingspanNames, getAllDiscordUsers, getWingspanNames } from "@/lib/playerMappings";
+import { loadPlayerDirectory } from "@/lib/players";
 
 // GET /api/players/names - Get all registered player names
 export async function GET() {
   try {
-    const wingspanNames = getAllWingspanNames();
-    const discordUsers = getAllDiscordUsers();
-
-    // Build a list of players with their discord username and wingspan names
-    const players = discordUsers.map((discord) => ({
+    const dir = await loadPlayerDirectory();
+    const players = dir.getAllDiscordUsers().map((discord) => ({
       discord,
-      wingspanNames: getWingspanNames(discord),
+      wingspanNames: dir.getWingspanNames(discord),
     }));
 
     return NextResponse.json({
-      wingspanNames,
+      wingspanNames: dir.getAllWingspanNames(),
       players,
     });
   } catch (error) {

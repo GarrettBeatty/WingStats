@@ -6,8 +6,8 @@ Tag the bot with an image attachment to parse and record a game.
 
 import asyncio
 import base64
-import json
 import os
+import time
 import random
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import aiohttp
 import discord
+from aiohttp import web
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -24,9 +25,13 @@ load_dotenv(Path(__file__).parent / ".env")
 
 # Configuration from environment variables
 DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
-API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:3000/api")
-SCOREBIRD_URL = os.getenv("SCOREBIRD_URL", "http://localhost:8000")
-PLAYERS_JSON_PATH = os.getenv("PLAYERS_JSON_PATH", "/app/ScoreBird/signups/players.json")
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:3001/api")
+# Shared secret for write endpoints such as /api/players/register.
+BOT_API_KEY = os.getenv("BOT_API_KEY", "")
+# Port for the health endpoint the Cloudflare Worker pings to keep this container awake.
+HEALTH_PORT = int(os.getenv("HEALTH_PORT", "8080"))
+# How long to cache the player list fetched from the API.
+PLAYER_CACHE_SECONDS = 300
 SITE_BASE_URL = os.getenv("SITE_BASE_URL", "https://wingstats.beatty.codes")
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "")
 
@@ -41,28 +46,30 @@ class WingStatsBot(discord.Client):
     def __init__(self):
         super().__init__(intents=intents)
         self.tree = app_commands.CommandTree(self)
-        self.player_mappings: dict[str, list[str]] = {}
-        self._load_player_mappings()
+        # {discord_username: {"wingspan name": [...]}}, loaded from the WingStats API
+        self.player_mappings: dict[str, dict] = {}
+        self._mappings_loaded_at = 0.0
 
-    def _load_player_mappings(self):
-        """Load Discord username to Wingspan name mappings."""
+    async def refresh_player_mappings(self, force: bool = False):
+        """Load Discord username to Wingspan name mappings from the API (cached)."""
+        if not force and time.monotonic() - self._mappings_loaded_at < PLAYER_CACHE_SECONDS:
+            return
         try:
-            if os.path.exists(PLAYERS_JSON_PATH):
-                with open(PLAYERS_JSON_PATH, "r") as f:
-                    self.player_mappings = json.load(f)
-                print(f"Loaded {len(self.player_mappings)} player mappings")
-            else:
-                print(f"No players.json found at {PLAYERS_JSON_PATH}")
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f"{API_BASE_URL}/players/names",
+                    timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    resp.raise_for_status()
+                    data = await resp.json()
+            self.player_mappings = {
+                p["discord"]: {"wingspan name": p["wingspanNames"]}
+                for p in data.get("players", [])
+            }
+            self._mappings_loaded_at = time.monotonic()
+            print(f"Loaded {len(self.player_mappings)} player mappings")
         except Exception as e:
             print(f"Failed to load player mappings: {e}")
-
-    def _save_player_mappings(self):
-        """Save player mappings back to file."""
-        try:
-            with open(PLAYERS_JSON_PATH, "w") as f:
-                json.dump(self.player_mappings, f, indent=2)
-        except Exception as e:
-            print(f"Failed to save player mappings: {e}")
 
     def get_wingspan_names(self, discord_username: str) -> list[str]:
         """Get Wingspan names for a Discord user."""
@@ -106,8 +113,24 @@ class WingStatsBot(discord.Client):
 
     async def setup_hook(self):
         """Called when bot is ready, syncs slash commands."""
+        await start_health_server()
+        await self.refresh_player_mappings(force=True)
         await self.tree.sync()
         print("Slash commands synced!")
+
+
+async def start_health_server():
+    """Tiny HTTP server so the Cloudflare Worker can check (and keep alive) this container."""
+    async def health(_request):
+        connected = bot.is_ready() and not bot.is_closed()
+        return web.json_response({"status": "ok" if connected else "starting"})
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", HEALTH_PORT).start()
+    print(f"Health server listening on :{HEALTH_PORT}")
 
 
 bot = WingStatsBot()
@@ -117,7 +140,6 @@ bot = WingStatsBot()
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     print(f"API Base URL: {API_BASE_URL}")
-    print(f"ScoreBird URL: {SCOREBIRD_URL}")
     print(f"Giphy API Key: {'configured' if GIPHY_API_KEY else 'NOT SET'}")
     print("------")
 
@@ -175,11 +197,11 @@ async def on_message(message: discord.Message):
             # Convert to base64
             image_b64 = base64.b64encode(image_bytes).decode("utf-8")
 
-            # Call ScoreBird parse endpoint
+            # Parse with ScoreBird through the WingStats API
             async with session.post(
-                f"{SCOREBIRD_URL}/parse",
+                f"{API_BASE_URL}/parse",
                 json={"image": image_b64},
-                timeout=aiohttp.ClientTimeout(total=60)
+                timeout=aiohttp.ClientTimeout(total=90)  # first parse after idle waits for the container to start
             ) as resp:
                 if resp.status != 200:
                     error_text = await resp.text()
@@ -190,12 +212,13 @@ async def on_message(message: discord.Message):
                 parse_result = await resp.json()
 
             if not parse_result.get("success"):
-                error_detail = parse_result.get("error", "Unknown error")
+                error_detail = parse_result.get("error") or "Unknown error"
                 await processing_msg.edit(
                     content=f"Could not parse the scorecard: {error_detail}"
                 )
                 return
 
+            # Player names come back already mapped to each player's canonical Wingspan name
             players = parse_result.get("players", [])
             winners = parse_result.get("winners", [])
 
@@ -205,35 +228,19 @@ async def on_message(message: discord.Message):
                 )
                 return
 
-            # Map parsed names to known player names
-            for player in players:
-                original_name = player["name"]
-                matched_name = bot.find_best_player_match(original_name)
-                player["name"] = matched_name
+            await bot.refresh_player_mappings()
 
-            # Transform scores to API format
-            api_players = []
-            for player in players:
-                scores = player.get("scores", {})
-                api_players.append({
-                    "name": player["name"],
-                    "birds": scores.get("bird_points") or 0,
-                    "bonus": scores.get("bonus") or 0,
-                    "endOfRound": scores.get("end_of_round") or 0,
-                    "eggs": scores.get("egg") or 0,
-                    "cachedFood": scores.get("cache") or 0,
-                    "tuckedCards": scores.get("tuck") or 0,
-                    "nectar": scores.get("nectar") or 0,
-                    "duetTokens": scores.get("duet_pts") or 0,
-                })
+            score_keys = ["birds", "bonus", "endOfRound", "eggs", "cachedFood", "tuckedCards", "nectar", "duetTokens"]
+            api_players = [
+                {"name": player["name"], **{k: player.get(k) or 0 for k in score_keys}}
+                for player in players
+            ]
 
             # Check for players whose score details failed to parse
             manual_entry_players = []
             for player, api_player in zip(players, api_players):
                 total = player.get("total", 0)
-                detail_sum = (api_player["birds"] + api_player["bonus"] + api_player["endOfRound"] +
-                              api_player["eggs"] + api_player["cachedFood"] + api_player["tuckedCards"] +
-                              api_player["nectar"] + api_player["duetTokens"])
+                detail_sum = sum(api_player[k] for k in score_keys)
                 if total > 0 and detail_sum == 0:
                     manual_entry_players.append(player["name"])
 
@@ -540,25 +547,31 @@ async def leaderboard_command(interaction: discord.Interaction):
 @app_commands.describe(wingspan_name="Your in-game Wingspan name")
 async def register_command(interaction: discord.Interaction, wingspan_name: str):
     discord_username = interaction.user.name.lower()
+    wingspan_name = wingspan_name.strip()
 
-    # Check if already registered
-    existing_names = bot.get_wingspan_names(discord_username)
-
-    if wingspan_name in existing_names:
-        await interaction.response.send_message(
-            f"'{wingspan_name}' is already registered to your Discord account.",
-            ephemeral=True
-        )
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{API_BASE_URL}/players/register",
+                json={"discordUsername": discord_username, "wingspanName": wingspan_name},
+                headers={"Authorization": f"Bearer {BOT_API_KEY}"},
+                timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status == 409:
+                    await interaction.response.send_message(
+                        f"'{wingspan_name}' is already registered to another player.",
+                        ephemeral=True
+                    )
+                    return
+                if resp.status != 200:
+                    raise RuntimeError(data.get("error") or f"API returned {resp.status}")
+    except Exception as e:
+        await interaction.response.send_message(f"Registration failed: {e}", ephemeral=True)
         return
 
-    # Add mapping
-    if discord_username not in bot.player_mappings:
-        bot.player_mappings[discord_username] = {"wingspan name": []}
-
-    bot.player_mappings[discord_username]["wingspan name"].append(wingspan_name)
-    bot._save_player_mappings()
-
-    all_names = bot.player_mappings[discord_username]["wingspan name"]
+    await bot.refresh_player_mappings(force=True)
+    all_names = data.get("names", [])
     await interaction.response.send_message(
         f"Registered '{wingspan_name}' to your Discord account!\n"
         f"Your registered names: {', '.join(all_names)}",
@@ -569,6 +582,7 @@ async def register_command(interaction: discord.Interaction, wingspan_name: str)
 @bot.tree.command(name="mynames", description="Show your registered Wingspan names")
 async def mynames_command(interaction: discord.Interaction):
     discord_username = interaction.user.name.lower()
+    await bot.refresh_player_mappings(force=True)
     names = bot.get_wingspan_names(discord_username)
 
     if not names:

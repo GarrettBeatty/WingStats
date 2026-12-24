@@ -24,7 +24,7 @@ export default function NewGamePage() {
       });
 
       if (!response.ok) {
-        const error = await response.json();
+        const error = (await response.json()) as { error?: string };
         throw new Error(error.error || "Failed to save game");
       }
 
@@ -66,7 +66,7 @@ export default function NewGamePage() {
       });
 
       if (!response.ok) {
-        const error = await response.json();
+        const error = (await response.json()) as { error?: string };
         throw new Error(error.error || "Failed to save game");
       }
 

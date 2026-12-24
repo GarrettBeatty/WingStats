@@ -12,6 +12,14 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // vinext / Cloudflare build output and generated types
+    "dist/**",
+    ".vinext/**",
+    ".cloudflare/**",
+    // Separate projects (AWS CDK, Python services)
+    "infra/**",
+    "scorebird-service/**",
+    "discord-bot/**",
   ]),
 ]);
 

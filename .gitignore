@@ -48,3 +48,10 @@ __pycache__/
 .Python
 *.egg-info/
 .eggs/
+/dist/
+.vinext/
+.cloudflare/
+
+# Cloudflare local secrets and one-off exports
+.dev.vars
+dynamo-export.sql

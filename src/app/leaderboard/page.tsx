@@ -38,7 +38,9 @@ export default function LeaderboardPage() {
       try {
         const response = await fetch("/api/players");
         if (!response.ok) throw new Error("Failed to fetch leaderboard");
-        const data = await response.json();
+        const data = (await response.json()) as {
+          players: (PlayerStats & { discordUsername?: string; aliases?: string[] })[];
+        };
 
         // Transform PlayerStats to LeaderboardEntry with rank (handling ties)
         let prevScore: number | null = null;

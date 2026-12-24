@@ -1,4 +1,4 @@
-import { resolvePlayerIdentity } from "@/lib/playerMappings";
+import type { PlayerDirectory } from "@/lib/players";
 import type { Game, RivalryNetwork } from "@/types/wingspan";
 
 const MIN_SHARED_GAMES = 2;
@@ -32,9 +32,10 @@ interface EdgeAccumulator {
 }
 
 function toCanonicalParticipant(
-  player: Game["players"][number]
+  player: Game["players"][number],
+  dir: PlayerDirectory
 ): CanonicalParticipant {
-  const identity = resolvePlayerIdentity(player.playerName);
+  const identity = dir.resolvePlayerIdentity(player.playerName);
   const canonicalId =
     identity.discordUsername ?? player.playerName.toLowerCase();
   const label = identity.discordUsername ?? player.playerName;
@@ -47,7 +48,7 @@ function toCanonicalParticipant(
   };
 }
 
-export function buildRivalryNetwork(games: Game[]): RivalryNetwork {
+export function buildRivalryNetwork(games: Game[], dir: PlayerDirectory): RivalryNetwork {
   const nodes = new Map<string, NodeAccumulator>();
   const edges = new Map<string, EdgeAccumulator>();
 
@@ -55,7 +56,7 @@ export function buildRivalryNetwork(games: Game[]): RivalryNetwork {
     const participantsById = new Map<string, CanonicalParticipant>();
 
     for (const player of game.players) {
-      const canonicalPlayer = toCanonicalParticipant(player);
+      const canonicalPlayer = toCanonicalParticipant(player, dir);
       const existingInGame = participantsById.get(canonicalPlayer.id);
 
       if (!existingInGame || canonicalPlayer.totalScore > existingInGame.totalScore) {

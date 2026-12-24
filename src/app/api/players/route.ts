@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getLeaderboard } from "@/lib/dynamodb";
+import { getLeaderboard } from "@/lib/db";
 
 // GET /api/players - Get all players with stats (leaderboard)
 export async function GET() {

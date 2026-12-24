@@ -41,7 +41,7 @@ export default function GamePage() {
         }
         throw new Error("Failed to fetch game");
       }
-      const data = await response.json();
+      const data = (await response.json()) as { game: Game };
       setGame(data.game);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load game");
@@ -65,7 +65,7 @@ export default function GamePage() {
       if (!response.ok) {
         throw new Error("Failed to update game");
       }
-      const result = await response.json();
+      const result = (await response.json()) as { game: Game };
       setGame(result.game);
       setIsEditing(false);
     } catch (err) {

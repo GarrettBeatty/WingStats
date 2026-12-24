@@ -78,11 +78,11 @@ export function ImageUpload({
         });
 
         if (!parseResponse.ok) {
-          const errorData = await parseResponse.json();
+          const errorData = (await parseResponse.json()) as { error?: string };
           throw new Error(errorData.error || "Failed to parse image");
         }
 
-        const parsedData = await parseResponse.json();
+        const parsedData = (await parseResponse.json()) as ParsedScoreData & { debugImage?: string | null };
         if (parsedData.debugImage) {
           setDebugImage(parsedData.debugImage);
           setShowDebug(true);

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createGame, getRecentGames } from "@/lib/dynamodb";
+import { createGame, getRecentGames, type CreateGameInput } from "@/lib/db";
 
 // GET /api/games - List recent games
 export async function GET(request: NextRequest) {
@@ -22,7 +22,7 @@ export async function GET(request: NextRequest) {
 // POST /api/games - Create a new game
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
+    const body = (await request.json()) as Partial<CreateGameInput>;
 
     // Validate required fields
     if (!body.playedAt || !body.players || body.players.length === 0) {

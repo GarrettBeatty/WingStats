@@ -28,7 +28,7 @@ export default function PlayersPage() {
       try {
         const response = await fetch("/api/players");
         if (!response.ok) throw new Error("Failed to fetch players");
-        const data = await response.json();
+        const data = (await response.json()) as { players: PlayerStats[] };
         setPlayers(data.players);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load players");

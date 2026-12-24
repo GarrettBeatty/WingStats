@@ -30,19 +30,17 @@ RUN git clone --depth 1 https://github.com/GarrettBeatty/ScoreBird.git /app/Scor
 # Create signups directory for players.json
 RUN mkdir -p /app/ScoreBird/signups
 
-# Copy players.json if it exists locally, otherwise create empty one
-COPY players.json /app/ScoreBird/signups/players.json
+# Start with an empty player list; /api/parse sends the real one with each request
+RUN echo "{}" > /app/ScoreBird/signups/players.json
 
 # Set PYTHONPATH to include ScoreBird root (code uses "from src.x import y")
 ENV PYTHONPATH="${PYTHONPATH}:/app/ScoreBird"
 
 # Copy application code
 COPY main.py .
-COPY discord_bot.py .
 
 # Expose port
 EXPOSE 8000
 
-# Default: run the FastAPI service
-# Use docker-compose to run the Discord bot separately
+# Run the FastAPI service
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

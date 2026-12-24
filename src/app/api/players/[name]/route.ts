@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   calculatePlayerStatsAggregated,
   getGamesByPlayerAggregated,
-} from "@/lib/dynamodb";
-import { resolvePlayerIdentity } from "@/lib/playerMappings";
+} from "@/lib/db";
+import { loadPlayerDirectory } from "@/lib/players";
 
 // GET /api/players/[name] - Get stats for a specific player (by Discord username or Wingspan name)
 export async function GET(
@@ -20,7 +20,7 @@ export async function GET(
     }
 
     // Resolve identity to handle both Discord usernames and Wingspan names
-    const identity = resolvePlayerIdentity(decodedName);
+    const identity = (await loadPlayerDirectory()).resolvePlayerIdentity(decodedName);
 
     const stats = await calculatePlayerStatsAggregated(decodedName);
 

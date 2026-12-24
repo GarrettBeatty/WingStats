@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getGame, updateGame, deleteGame } from "@/lib/dynamodb";
+import { getGame, updateGame, deleteGame } from "@/lib/db";
 import { z } from "zod";
 
 const playerScoreSchema = z.object({
