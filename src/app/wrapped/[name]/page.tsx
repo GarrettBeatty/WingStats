@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useEffect, useState } from "react";
+import { Suspense, use, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import type { ScoreBreakdown } from "@/types/wingspan";
@@ -62,8 +62,7 @@ function RivalCard({ title, rival, line, empty }: { title: string; rival: Wrappe
   );
 }
 
-export default function WrappedPlayerPage({ params }: { params: Promise<{ name: string }> }) {
-  const { name } = use(params);
+function WrappedPlayer({ name }: { name: string }) {
   const searchParams = useSearchParams();
   const year = Number(searchParams.get("year")) || new Date().getFullYear();
   const [data, setData] = useState<WrappedSummary | null>(null);
@@ -213,5 +212,15 @@ export default function WrappedPlayerPage({ params }: { params: Promise<{ name: 
         )}
       </Slide>
     </div>
+  );
+}
+
+// useSearchParams needs a Suspense boundary when the page is rendered on the server.
+export default function WrappedPlayerPage({ params }: { params: Promise<{ name: string }> }) {
+  const { name } = use(params);
+  return (
+    <Suspense fallback={<p className="text-muted-foreground">Unwrapping your year...</p>}>
+      <WrappedPlayer name={name} />
+    </Suspense>
   );
 }

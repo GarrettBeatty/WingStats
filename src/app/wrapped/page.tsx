@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
@@ -11,7 +11,7 @@ interface WrappedPlayer {
   wins: number;
 }
 
-export default function WrappedIndexPage() {
+function WrappedIndex() {
   const searchParams = useSearchParams();
   const year = Number(searchParams.get("year")) || new Date().getFullYear();
   const [players, setPlayers] = useState<WrappedPlayer[] | null>(null);
@@ -65,5 +65,14 @@ export default function WrappedIndexPage() {
         </div>
       )}
     </div>
+  );
+}
+
+// useSearchParams needs a Suspense boundary when the page is rendered on the server.
+export default function WrappedIndexPage() {
+  return (
+    <Suspense fallback={<p className="text-muted-foreground">Loading the flock...</p>}>
+      <WrappedIndex />
+    </Suspense>
   );
 }
