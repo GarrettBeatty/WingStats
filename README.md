@@ -86,15 +86,22 @@ npx cf d1 raw <D1_DATABASE_ID> --sql "$(cat dynamo-export.sql)"
 
 The export only reads from DynamoDB and uses `INSERT OR IGNORE`, so it's safe to re-run.
 
-### CI/CD
+### Automatic deploys (Workers Builds)
 
-`.github/workflows/deploy.yml` deploys on every push to `main`. It applies D1 migrations, builds the container images and deploys the Worker. It needs:
+Cloudflare builds and deploys on every push to `main` through its GitHub integration. To set it up (once, after the first deploy):
 
-| Name | Kind | Value |
-|------|------|-------|
-| `CLOUDFLARE_API_TOKEN` | Secret | API token with Workers, D1 and Containers edit access |
-| `CLOUDFLARE_ACCOUNT_ID` | Secret | Your Cloudflare account ID |
-| `D1_DATABASE_ID` | Variable | The D1 database ID from step 2 |
+1. In the Cloudflare dashboard, open **Workers & Pages → wingstats → Settings → Build** and connect this GitHub repository.
+2. Use these settings:
+
+   | Setting | Value |
+   |---------|-------|
+   | Production branch | `main` |
+   | Build command | *(empty: the deploy command builds)* |
+   | Deploy command | `npx cf d1 migrations apply $D1_DATABASE_ID && npm run deploy` |
+   | Non-production branch builds | Off (Workers with Containers get no preview URLs) |
+   | Build variable `D1_DATABASE_ID` | The D1 database ID |
+
+The deploy command applies any new D1 migrations, then builds the site and both container images and rolls them out.
 
 ## Discord Bot Commands
 
