@@ -11,6 +11,7 @@ const navigation = [
   { name: "Leaderboard", href: "/leaderboard" },
   { name: "Head-to-Head", href: "/h2h" },
   { name: "Odds", href: "/odds" },
+  { name: "Seeds", href: "/bets" },
   { name: "Wrapped", href: "/wrapped" },
 ];
 

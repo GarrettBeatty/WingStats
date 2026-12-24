@@ -109,6 +109,17 @@ The deploy command applies any new D1 migrations, then builds the site and both 
 - `/stats <player>`: get stats for a player
 - `/leaderboard`: show the top 10 players
 - `/odds @a @b [@c @d @e]`: each player's chance to win tonight (or type names in `others`)
+
+Play-money betting (seeds; everyone starts with 1,000):
+
+- `/startgame @a @b [...] [minutes]`: open betting on a game that's about to start. Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
+- `/bet <stake> <pick1> [pick2-4]`: bet on a line from the board; start typing to search. Two or more picks make a parlay
+- `/lock`: close betting early
+- `/mybets`: your seeds and recent bets
+- `/seeds`: seed standings
+- `/bailout`: back up to 100 seeds if you're broke, once a day
+
+Bets settle automatically when that lineup's scoresheet is uploaded. Tables with no game are voided after 12 hours and stakes refunded. The web board is at `/odds?table=N` and standings at `/bets`.
 - `/recent [count]`: show recent games
 - `/register <name>`: register your Discord username to a Wingspan name
 - `/mynames`: show your registered Wingspan names

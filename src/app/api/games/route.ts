@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createGame, getAllGames, getRecentGames, type CreateGameInput } from "@/lib/db";
 import { loadPlayerDirectory } from "@/lib/players";
 import { computeRatings } from "@/lib/ratings";
+import { settleForGame, type SettledBet } from "@/lib/betting";
 
 // GET /api/games - List recent games
 export async function GET(request: NextRequest) {
@@ -65,7 +66,15 @@ export async function POST(request: NextRequest) {
       console.error("Error computing rating changes:", err);
     }
 
-    return NextResponse.json({ game, ratingChanges }, { status: 201 });
+    // Settle any open betting table for this lineup. Also best effort.
+    let bets: { tableId: number; bets: SettledBet[] } | null = null;
+    try {
+      bets = await settleForGame(game);
+    } catch (err) {
+      console.error("Error settling bets:", err);
+    }
+
+    return NextResponse.json({ game, ratingChanges, bets }, { status: 201 });
   } catch (error) {
     console.error("Error creating game:", error);
     return NextResponse.json(

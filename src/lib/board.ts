@@ -118,7 +118,7 @@ export function buildBoard(
   dir: PlayerDirectory,
   names: string[],
   grade?: { game: Game },
-): Board {
+): Board & { playerIds: string[] } {
   const ordered = scoredGames(allGames);
   const cutoff = grade ? ordered.findIndex((g) => g.id === grade.game.id) : -1;
   const history = cutoff >= 0 ? ordered.slice(0, cutoff) : ordered;
@@ -330,7 +330,8 @@ export function buildBoard(
     }
   }
 
-  const board: Board = {
+  const board: Board & { playerIds: string[] } = {
+    playerIds: players.map((p) => p.id),
     players: players.map(({ name, rating, provisional, games, projected, spread }) => ({
       name, rating, provisional, games, projected, spread,
     })),
@@ -348,7 +349,8 @@ export function buildBoard(
   return board;
 }
 
-function gradeBoard(board: Board, players: { id: string; name: string }[], game: Game, dir: PlayerDirectory) {
+/** Settle every selection on `board` against a played game. `players` are the board's players, in order, with identity ids. */
+export function gradeBoard(board: Board, players: { id: string; name: string }[], game: Game, dir: PlayerDirectory) {
   const people = participants({ ...game, players: game.players.filter((p) => p.totalScore > 0) }, dir);
   const byId = new Map(people.map((p) => [p.id, p]));
   const score = (id: string) => byId.get(id)?.score ?? 0;

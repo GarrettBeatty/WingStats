@@ -40,6 +40,26 @@ interface Board {
   graded?: { gameId: string; playedAt: string; scores: { name: string; score: number; isWinner: boolean }[] };
 }
 
+interface TableBet {
+  id: number;
+  username: string;
+  legs: { selectionId: string; label: string; marketTitle: string; probability: number; result?: "won" | "lost" }[];
+  stake: number;
+  payout: number;
+  status: "open" | "won" | "lost" | "void";
+}
+
+interface TableInfo {
+  id: number;
+  createdBy: string;
+  createdAt: string;
+  locksAt: string;
+  locked: boolean;
+  status: "open" | "settled" | "void";
+  gameId: string | null;
+  bets: TableBet[];
+}
+
 interface Leg {
   marketId: string;
   marketTitle: string;
@@ -69,14 +89,19 @@ function Sportsbook() {
   const router = useRouter();
   const pathname = usePathname();
   const gameId = searchParams.get("game");
+  const tableId = searchParams.get("table");
   const selected = (searchParams.get("players") ?? "").split(",").filter(Boolean);
-  const query = gameId ? `game=${encodeURIComponent(gameId)}` : `players=${encodeURIComponent(selected.join(","))}`;
-  const ready = !!gameId || selected.length >= 2;
+  const query = tableId
+    ? `table=${encodeURIComponent(tableId)}`
+    : gameId
+      ? `game=${encodeURIComponent(gameId)}`
+      : `players=${encodeURIComponent(selected.join(","))}`;
+  const ready = !!tableId || !!gameId || selected.length >= 2;
 
   const [roster, setRoster] = useState<RosterPlayer[]>([]);
   const [showAll, setShowAll] = useState(false);
   const [format, setFormat] = useState<Format>("american");
-  const [result, setResult] = useState<{ query: string; board: Board | null; error: string | null } | null>(null);
+  const [result, setResult] = useState<{ query: string; board: Board | null; table?: TableInfo; error: string | null } | null>(null);
   const [slip, setSlip] = useState<{ query: string; legs: Leg[] }>({ query: "", legs: [] });
 
   useEffect(() => {
@@ -89,21 +114,30 @@ function Sportsbook() {
   useEffect(() => {
     if (!ready) return;
     let cancelled = false;
-    fetch(`/api/board?${query}`)
+    fetch(tableId ? `/api/tables/${encodeURIComponent(tableId)}` : `/api/board?${query}`)
       .then(async (r) => {
-        const body = (await r.json()) as Board & { error?: string };
+        const body = (await r.json()) as Board & { table?: TableInfo & { board: Board }; error?: string };
         if (!r.ok) throw new Error(body.error ?? "Failed to load the board");
         return body;
       })
-      .then((b) => !cancelled && setResult({ query, board: b, error: null }))
+      .then((b) => {
+        if (cancelled) return;
+        if (b.table) {
+          const { board: tableBoard, ...info } = b.table;
+          setResult({ query, board: tableBoard, table: info, error: null });
+        } else {
+          setResult({ query, board: b, error: null });
+        }
+      })
       .catch((e: Error) => !cancelled && setResult({ query, board: null, error: e.message }));
     return () => {
       cancelled = true;
     };
-  }, [query, ready]);
+  }, [query, ready, tableId]);
 
   const current = ready && result?.query === query ? result : null;
   const board = current?.board ?? null;
+  const table = current?.table ?? null;
   // A new table starts a fresh slip.
   const legs = slip.query === query ? slip.legs : [];
 
@@ -157,7 +191,9 @@ function Sportsbook() {
         </div>
       </div>
 
-      {gameId ? (
+      {tableId ? (
+        board && table && <TableHeader table={table} board={board} />
+      ) : gameId ? (
         board?.graded && (
           <Card className="border-emerald-300 dark:border-emerald-800">
             <CardHeader>
@@ -239,6 +275,7 @@ function Sportsbook() {
         <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_300px]">
           <div className="space-y-8">
             <ProjectionStrip board={board} />
+            {table && <TableBets table={table} format={format} />}
             {GROUPS.map((group) => {
               const markets = board.markets.filter((m) => m.group === group);
               if (markets.length === 0) return null;
@@ -269,6 +306,92 @@ function Sportsbook() {
         </div>
       )}
     </div>
+  );
+}
+
+function TableHeader({ table, board }: { table: TableInfo; board: Board }) {
+  const names = board.players.map((p) => p.name).join(" vs ");
+  const status =
+    table.status === "settled"
+      ? "Settled"
+      : table.status === "void"
+        ? "Void: no game was uploaded, so every stake was refunded"
+        : table.locked
+          ? "Locked: waiting for the scoresheet"
+          : `Taking bets until ${new Date(table.locksAt).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+  return (
+    <Card className={table.status === "open" && !table.locked ? "border-emerald-300 dark:border-emerald-800" : undefined}>
+      <CardHeader>
+        <CardTitle>
+          Table #{table.id}: {names}
+        </CardTitle>
+        <CardDescription>
+          {status}. Opened by {table.createdBy}. Bet with <code>/bet</code> in Discord; this board&apos;s odds were frozen when the
+          table opened.
+        </CardDescription>
+      </CardHeader>
+      {board.graded && (
+        <CardContent className="flex flex-wrap gap-2">
+          {[...board.graded.scores]
+            .sort((a, b) => b.score - a.score)
+            .map((s) => (
+              <Link key={s.name} href={`/games/${board.graded!.gameId}`} className="rounded-full border px-3 py-1 text-sm hover:bg-muted">
+                {s.isWinner && "🏆 "}
+                <span className="font-medium">{s.name}</span> {s.score}
+              </Link>
+            ))}
+        </CardContent>
+      )}
+    </Card>
+  );
+}
+
+function TableBets({ table, format }: { table: TableInfo; format: Format }) {
+  return (
+    <section className="space-y-3">
+      <h2 className="text-lg font-semibold">Bets on this table</h2>
+      {table.bets.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No bets yet.</p>
+      ) : (
+        <div className="grid gap-3 sm:grid-cols-2">
+          {table.bets.map((b) => {
+            const combined = b.legs.reduce((p, l) => p * clamp(l.probability), 1);
+            return (
+              <div
+                key={b.id}
+                className={cn(
+                  "rounded-lg border p-3 text-sm",
+                  b.status === "won" && "border-emerald-500 bg-emerald-50 dark:bg-emerald-950",
+                  b.status === "lost" && "opacity-60",
+                )}
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="truncate font-medium">{b.username}</span>
+                  <span className="shrink-0 font-mono tabular-nums">{formatParlay(combined, format)}</span>
+                </div>
+                <ul className="mt-1 space-y-0.5">
+                  {b.legs.map((l) => (
+                    <li key={l.selectionId} className="truncate text-muted-foreground">
+                      {l.result === "won" ? "✓ " : l.result === "lost" ? "✗ " : "• "}
+                      <span className="text-foreground">{l.label}</span> · {l.marketTitle}
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-1 text-xs">
+                  {b.status === "won"
+                    ? `Won ${b.payout - b.stake} seeds`
+                    : b.status === "lost"
+                      ? `Lost ${b.stake} seeds`
+                      : b.status === "void"
+                        ? `${b.stake} seeds refunded`
+                        : `${b.stake} seeds to win ${b.payout}`}
+                </p>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
   );
 }
 
