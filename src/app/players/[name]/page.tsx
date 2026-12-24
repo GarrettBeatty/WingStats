@@ -11,6 +11,7 @@ import { PlaystyleRadar } from "@/components/statistics/playstyle-radar";
 import { RatingChart, type RatingSummary } from "@/components/statistics/rating-chart";
 import { ScoreHistogram } from "@/components/statistics/score-histogram";
 import { TrophyCase, type PlayerRecordsData } from "@/components/statistics/trophy-case";
+import { SportsbookCard } from "@/components/statistics/sportsbook-card";
 import { ScoreTrendChart } from "@/components/statistics/score-trend-chart";
 import { RollingAverageChart } from "@/components/statistics/rolling-average-chart";
 import { CategoryBreakdown } from "@/components/statistics/category-breakdown";
@@ -227,6 +228,8 @@ export default function PlayerPage() {
       </div>
 
       {records && <TrophyCase records={records} />}
+
+      {data.identity?.discordUsername && <SportsbookCard username={data.identity.discordUsername} />}
 
       {/* Player Insights */}
       <PlayerInsights

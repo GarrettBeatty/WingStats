@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { createGame, getAllGames, getRecentGames, type CreateGameInput } from "@/lib/db";
 import { loadPlayerDirectory } from "@/lib/players";
 import { computeRatings } from "@/lib/ratings";
-import { settleForGame, type SettledBet } from "@/lib/betting";
+import { settleForGame, type Settlement } from "@/lib/betting";
+import { housekeeping } from "@/lib/seasons";
 
 // GET /api/games - List recent games
 export async function GET(request: NextRequest) {
@@ -67,8 +68,9 @@ export async function POST(request: NextRequest) {
     }
 
     // Settle any open betting table for this lineup. Also best effort.
-    let bets: { tableId: number; bets: SettledBet[] } | null = null;
+    let bets: Settlement | null = null;
     try {
+      await housekeeping();
       bets = await settleForGame(game);
     } catch (err) {
       console.error("Error settling bets:", err);

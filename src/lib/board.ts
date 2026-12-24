@@ -28,11 +28,13 @@ export interface Selection {
   line?: number;
   /** Set when the board is graded against a played game. */
   result?: "won" | "lost";
+  /** On a betting table: the model's price before the money moved the line. */
+  fairProbability?: number;
 }
 
 export interface Market {
   id: string;
-  group: "Winner" | "Player points" | "Spreads" | "Table" | "Props";
+  group: "Winner" | "Player points" | "Spreads" | "Head-to-head" | "Table" | "Props";
   title: string;
   subtitle?: string;
   selections: Selection[];
@@ -105,9 +107,62 @@ export function decimalOdds(p: number): string {
 
 const PROP_CATEGORIES: { key: keyof ScoreBreakdown; label: string }[] = [
   { key: "birds", label: "Most bird points" },
+  { key: "bonus", label: "Most bonus-card points" },
+  { key: "endOfRound", label: "Most round-goal points" },
   { key: "eggs", label: "Most egg points" },
   { key: "tuckedCards", label: "Most tucked-card points" },
 ];
+
+/** Category matchups between each pair of players. */
+const H2H_CATEGORIES: { key: keyof ScoreBreakdown; label: string }[] = [
+  { key: "birds", label: "bird points" },
+  { key: "eggs", label: "egg points" },
+];
+
+/** "Top score in a category" over/unders, e.g. the best bonus-card score at the table. */
+const TOP_CATEGORIES: { key: keyof ScoreBreakdown; id: string; title: string }[] = [
+  { key: "bonus", id: "top-bonus", title: "Best bonus-card score" },
+  { key: "endOfRound", id: "top-rounds", title: "Best round-goal score" },
+];
+
+/**
+ * The player a selection is rooting for, or null when it's about the whole
+ * table. Players at a table may only bet on lines that back themselves, so
+ * nobody can profit from playing badly on purpose.
+ */
+export function backs(selectionId: string): string | null {
+  const [kind, ...rest] = selectionId.split(":");
+  switch (kind) {
+    case "winner":
+      return rest[0];
+    case "total":
+      return rest[1] === "over" ? rest[0] : null;
+    case "spread":
+      return rest[2] === "fav" ? rest[0] : rest[1];
+    case "most":
+      return rest[1];
+    case "h2h":
+      return rest[3] === "a" ? rest[1] : rest[2];
+    default:
+      return null;
+  }
+}
+
+/**
+ * The bot's "lock of the night": the line it's most confident in, ignoring
+ * near-certainties that aren't worth betting.
+ */
+export function lockOfTheNight(board: Board): { market: Market; selection: Selection } | null {
+  let best: { market: Market; selection: Selection } | null = null;
+  for (const market of board.markets) {
+    if (market.group === "Winner") continue;
+    for (const selection of market.selections) {
+      if (selection.probability < 0.6 || selection.probability > 0.85) continue;
+      if (!best || selection.probability > best.selection.probability) best = { market, selection };
+    }
+  }
+  return best;
+}
 
 /**
  * Build the board for `names`. When grading a played game, only games before
@@ -185,13 +240,28 @@ export function buildBoard(
   const sims: number[][] = Array.from({ length: SIMULATIONS }, () =>
     players.map((p) => p.projected + p.spread * heavyTailed(rand)),
   );
+  // Category props: each simulated game draws one real game per player, so a
+  // player's categories stay consistent with each other.
   const categoryWins = PROP_CATEGORIES.map(() => new Array(k).fill(0));
+  const pairs: [number, number][] = [];
+  for (let i = 0; i < k; i++) for (let j = i + 1; j < k; j++) pairs.push([i, j]);
+  const h2hWins = H2H_CATEGORIES.map(() => pairs.map(() => 0)); // first player strictly ahead
+  const topDraws = TOP_CATEGORIES.map(() => new Array<number>(SIMULATIONS));
   for (let s = 0; s < SIMULATIONS; s++) {
+    const drawn = players.map((p) => p.recent[Math.floor(rand() * p.recent.length)].scores);
     PROP_CATEGORIES.forEach((c, ci) => {
-      const draws = players.map((p) => p.recent[Math.floor(rand() * p.recent.length)].scores[c.key] || 0);
+      const draws = drawn.map((d) => d[c.key] || 0);
       const best = Math.max(...draws);
       const winners = draws.map((d, i) => (d === best ? i : -1)).filter((i) => i >= 0);
       winners.forEach((i) => (categoryWins[ci][i] += 1 / winners.length));
+    });
+    H2H_CATEGORIES.forEach((c, ci) => {
+      pairs.forEach(([a, b], pi) => {
+        if ((drawn[a][c.key] || 0) > (drawn[b][c.key] || 0)) h2hWins[ci][pi]++;
+      });
+    });
+    TOP_CATEGORIES.forEach((c, ci) => {
+      topDraws[ci][s] = Math.max(...drawn.map((d) => d[c.key] || 0));
     });
   }
   const share = (pred: (scores: number[]) => boolean) => round3(sims.filter(pred).length / SIMULATIONS);
@@ -318,6 +388,41 @@ export function buildBoard(
     });
   });
 
+  TOP_CATEGORIES.forEach((c, ci) => {
+    const values = topDraws[ci];
+    const line = half(median(values));
+    const over = round3(values.filter((v) => v > line).length / SIMULATIONS);
+    markets.push({
+      id: c.id,
+      group: "Props",
+      title: c.title,
+      subtitle: "Highest at the table",
+      selections: [
+        { id: `${c.id}:over`, label: `Over ${line}`, probability: over, line },
+        { id: `${c.id}:under`, label: `Under ${line}`, probability: round3(1 - over), line },
+      ],
+    });
+  });
+
+  // Head-to-head category matchups. The second player wins ties.
+  H2H_CATEGORIES.forEach((c, ci) => {
+    pairs.forEach(([a, b], pi) => {
+      const pa = players[a];
+      const pb = players[b];
+      const p = round3(h2hWins[ci][pi] / SIMULATIONS);
+      markets.push({
+        id: `h2h:${c.key}:${pa.id}:${pb.id}`,
+        group: "Head-to-head",
+        title: `${pa.name} vs ${pb.name}: more ${c.label}`,
+        subtitle: `${pb.name} wins ties`,
+        selections: [
+          { id: `h2h:${c.key}:${pa.id}:${pb.id}:a`, label: pa.name, probability: p },
+          { id: `h2h:${c.key}:${pa.id}:${pb.id}:b`, label: pb.name, probability: round3(1 - p) },
+        ],
+      });
+    });
+  });
+
   // How often this exact table has met, and its latest game (for grading).
   const ids = new Set(players.map((p) => p.id));
   let sameTableGames = 0;
@@ -386,6 +491,18 @@ export function gradeBoard(board: Board, players: { id: string; name: string }[]
         return (sorted[sorted.length - 1] >= 100) === (rest[0] === "yes");
       case "photo-finish":
         return (margin <= 3) === (rest[0] === "yes");
+      case "top-bonus":
+      case "top-rounds": {
+        const key = kind === "top-bonus" ? "bonus" : "endOfRound";
+        const best = Math.max(...players.map((p) => byId.get(p.id)?.scores[key] || 0));
+        return rest[0] === "over" ? best > line : best < line;
+      }
+      case "h2h": {
+        const [cat, aId, bId, side] = rest as [keyof ScoreBreakdown, string, string, string];
+        const a = byId.get(aId)?.scores[cat] || 0;
+        const b = byId.get(bId)?.scores[cat] || 0;
+        return side === "a" ? a > b : a <= b;
+      }
       case "most": {
         const [cat, id] = rest as [keyof ScoreBreakdown, string];
         const vals = players.map((p) => byId.get(p.id)?.scores[cat] || 0);

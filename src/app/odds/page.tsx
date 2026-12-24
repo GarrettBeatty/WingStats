@@ -7,7 +7,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils";
 
 const MAX_PLAYERS = 5;
-const GROUPS = ["Winner", "Player points", "Spreads", "Table", "Props"] as const;
+const GROUPS = ["Winner", "Player points", "Spreads", "Head-to-head", "Table", "Props"] as const;
 type Format = "american" | "decimal" | "percent";
 
 interface RosterPlayer {
@@ -22,6 +22,8 @@ interface Selection {
   label: string;
   probability: number;
   result?: "won" | "lost";
+  /** On a betting table: the price before bets moved the line. */
+  fairProbability?: number;
 }
 
 interface Market {
@@ -49,6 +51,17 @@ interface TableBet {
   status: "open" | "won" | "lost" | "void";
 }
 
+interface TableChallenge {
+  id: number;
+  challenger: string;
+  opponent: string;
+  label: string;
+  marketTitle: string;
+  stake: number;
+  status: "pending" | "accepted" | "declined" | "settled" | "void";
+  winner: string | null;
+}
+
 interface TableInfo {
   id: number;
   createdBy: string;
@@ -58,6 +71,7 @@ interface TableInfo {
   status: "open" | "settled" | "void";
   gameId: string | null;
   bets: TableBet[];
+  challenges: TableChallenge[];
 }
 
 interface Leg {
@@ -326,8 +340,8 @@ function TableHeader({ table, board }: { table: TableInfo; board: Board }) {
           Table #{table.id}: {names}
         </CardTitle>
         <CardDescription>
-          {status}. Opened by {table.createdBy}. Bet with <code>/bet</code> in Discord; this board&apos;s odds were frozen when the
-          table opened.
+          {status}. Opened by {table.createdBy}. Bet with <code>/bet</code> in Discord. The odds were set when the table opened and move
+          as bets come in (▲ more expensive, ▼ cheaper). Players can only bet on themselves.
         </CardDescription>
       </CardHeader>
       {board.graded && (
@@ -391,6 +405,30 @@ function TableBets({ table, format }: { table: TableInfo; format: Format }) {
           })}
         </div>
       )}
+      {table.challenges.some((c) => c.status !== "declined") && (
+        <>
+          <h3 className="pt-2 font-semibold">Challenges</h3>
+          <ul className="space-y-1 text-sm">
+            {table.challenges
+              .filter((c) => c.status !== "declined")
+              .map((c) => (
+                <li key={c.id}>
+                  ⚔️ <span className="font-medium">{c.challenger}</span> backs {c.marketTitle}: {c.label}, vs{" "}
+                  <span className="font-medium">{c.opponent}</span> for {c.stake} each:{" "}
+                  <span className="text-muted-foreground">
+                    {c.status === "settled"
+                      ? `${c.winner} won ${c.stake * 2}`
+                      : c.status === "pending"
+                        ? "waiting for an answer"
+                        : c.status === "void"
+                          ? "refunded"
+                          : "on"}
+                  </span>
+                </li>
+              ))}
+          </ul>
+        </>
+      )}
     </section>
   );
 }
@@ -451,7 +489,17 @@ function MarketCard({
                 {s.result === "won" && "✓ "}
                 {s.label}
               </span>
-              <span className="shrink-0 font-mono font-semibold tabular-nums">{formatOdds(s.probability, format)}</span>
+              <span className="flex shrink-0 items-baseline gap-1">
+                {s.fairProbability !== undefined && Math.abs(s.fairProbability - s.probability) >= 0.005 && (
+                  <span
+                    className={cn("text-xs", s.probability > s.fairProbability ? "text-rose-500" : "text-emerald-600")}
+                    title={`Opened at ${formatOdds(s.fairProbability, format)}; moved by the bets placed`}
+                  >
+                    {s.probability > s.fairProbability ? "▲" : "▼"}
+                  </span>
+                )}
+                <span className="font-mono font-semibold tabular-nums">{formatOdds(s.probability, format)}</span>
+              </span>
             </button>
           );
         })}

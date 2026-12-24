@@ -110,16 +110,18 @@ The deploy command applies any new D1 migrations, then builds the site and both 
 - `/leaderboard`: show the top 10 players
 - `/odds @a @b [@c @d @e]`: each player's chance to win tonight (or type names in `others`)
 
-Play-money betting (seeds; everyone starts with 1,000):
+Play-money betting (seeds). Each calendar month is a season: everyone starts with 1,000, the top bankroll at month's end is champion, and everyone resets.
 
-- `/startgame @a @b [...] [minutes]`: open betting on a game that's about to start. Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
-- `/bet <stake> <pick1> [pick2-4]`: bet on a line from the board; start typing to search. Two or more picks make a parlay
+- `/startgame @a @b [...] [minutes]`: open betting on a game that's about to start. The post has a button per player for quick bets on the winner and a "lock of the night". Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
+- `/bet <stake> <pick1> [pick2-4]`: bet on any line from the board; start typing to search. Two or more picks make a parlay. Search "futures" for month-long bets (top rating, most games, most wins)
+- `/challenge @someone <stake> <pick>`: you back a line, they take the other side, winner takes both stakes
+- `/futures`: this month's futures board
 - `/lock`: close betting early
-- `/mybets`: your seeds and recent bets
-- `/seeds`: seed standings
+- `/mybets`: your seeds, stats, achievements and recent bets
+- `/seeds`: this season's standings
 - `/bailout`: back up to 100 seeds if you're broke, once a day
 
-Bets settle automatically when that lineup's scoresheet is uploaded. Tables with no game are voided after 12 hours and stakes refunded. The web board is at `/odds?table=N` and standings at `/bets`.
+Lines move as bets come in. Players at a table can only bet on themselves (to win, their points over, their side of spreads and head-to-heads). Bets and challenges settle automatically when that lineup's scoresheet is uploaded, and the bot posts the results with the biggest winner, longshot and worst beat. Tables with no game are voided after 12 hours and stakes refunded. The web board is at `/odds?table=N`, and standings, futures, champions and achievements are at `/bets`.
 - `/recent [count]`: show recent games
 - `/register <name>`: register your Discord username to a Wingspan name
 - `/mynames`: show your registered Wingspan names

@@ -124,7 +124,8 @@ class WingStatsBot(discord.Client):
         """Called when bot is ready, syncs slash commands."""
         await start_health_server()
         await self.refresh_player_mappings(force=True)
-        self.loop.create_task(announce_locks_loop())
+        self.add_dynamic_items(QuickBetButton, ChallengeButton)
+        self.loop.create_task(announcements_loop())
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
         await self.tree.sync(guild=guild)
@@ -351,20 +352,16 @@ async def on_message(message: discord.Message):
 
             # Bets on this lineup's open table settle when the game is saved
             settled = game_response.get("bets")
-            if settled and settled.get("bets"):
-                bet_parts = []
-                for b in settled["bets"]:
-                    picks = " + ".join(b["legs"])
-                    if b["status"] == "won":
-                        bet_parts.append(f":moneybag: **{b['username']}** cashed {b['payout']} seeds ({picks})")
-                    else:
-                        bet_parts.append(f":x: **{b['username']}** lost {b['stake']} ({picks})")
-                response_lines.append(f"\n**Table #{settled['tableId']} bets**\n" + "\n".join(bet_parts))
 
             game_url = f"{SITE_BASE_URL}/games/{game_id}"
             response_lines.append(f"\n:link: {game_url}")
 
             await processing_msg.edit(content="\n".join(response_lines))
+            if settled and settled.get("tableId"):
+                if settled.get("bets") or settled.get("challenges"):
+                    await message.channel.send(format_settlement(settled)[:2000])
+                # Posted here, so the announcements loop doesn't post it again
+                await bot_api("POST", "/tables/settled", {"id": settled["tableId"]})
 
             if manual_entry_players:
                 names = ", ".join(f"**{n}**" for n in manual_entry_players)
@@ -611,6 +608,7 @@ async def odds_command(
 # ============================================
 
 _tables_cache: dict = {"at": 0.0, "tables": []}
+_futures_cache: dict = {"at": 0.0, "board": None}
 
 
 async def bettable_tables(force: bool = False) -> list:
@@ -622,6 +620,17 @@ async def bettable_tables(force: bool = False) -> list:
             tables = (await resp.json()).get("tables", []) if resp.status == 200 else []
     _tables_cache.update(at=time.time(), tables=tables)
     return tables
+
+
+async def futures_board(force: bool = False) -> Optional[dict]:
+    """This month's futures board. Cached for a minute for autocomplete."""
+    if not force and _futures_cache["board"] and time.time() - _futures_cache["at"] < 60:
+        return _futures_cache["board"]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{API_BASE_URL}/futures", timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            board = await resp.json() if resp.status == 200 else None
+    _futures_cache.update(at=time.time(), board=board)
+    return board
 
 
 async def bot_api(method: str, path: str, payload: Optional[dict] = None) -> tuple[int, dict]:
@@ -641,12 +650,198 @@ async def bot_api(method: str, path: str, payload: Optional[dict] = None) -> tup
             return resp.status, data
 
 
+async def public_api(path: str, params: Optional[dict] = None) -> dict:
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{API_BASE_URL}{path}", params=params, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            return await resp.json()
+
+
+async def channel_by_id(channel_id: Optional[str]):
+    if not channel_id:
+        return None
+    channel = bot.get_channel(int(channel_id))
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(int(channel_id))
+        except discord.HTTPException:
+            return None
+    return channel
+
+
 def table_url(table_id: int) -> str:
     return f"{SITE_BASE_URL}/odds?table={table_id}"
 
 
 def table_names(table: dict) -> str:
     return " vs ".join(p["name"] for p in table["board"]["players"])
+
+
+def combined_probability(legs: list) -> float:
+    p = 1.0
+    for leg in legs:
+        p *= min(max(leg["probability"], 0.01), 0.99)
+    return p
+
+
+def lock_of_the_night(board: dict) -> Optional[tuple[dict, dict]]:
+    """The line the model likes most, skipping near-certainties (same rule as the site)."""
+    best = None
+    for m in board["markets"]:
+        if m["group"] == "Winner":
+            continue
+        for s in m["selections"]:
+            if 0.6 <= s["probability"] <= 0.85 and (best is None or s["probability"] > best[1]["probability"]):
+                best = (m, s)
+    return best
+
+
+def format_settlement(s: dict, names: Optional[str] = None) -> str:
+    """The results post: every bet and challenge, then the highlights."""
+    lines = [f"**Table #{s['tableId']} results**" + (f" ({names})" if names else "")]
+    bets = s.get("bets", [])
+    for b in bets[:15]:
+        picks = " + ".join(b["legs"])
+        if b["status"] == "won":
+            lines.append(f":moneybag: **{b['username']}** cashed {b['payout']} seeds ({picks})")
+        else:
+            lines.append(f":x: **{b['username']}** lost {b['stake']} ({picks})")
+    if len(bets) > 15:
+        lines.append(f"...and {len(bets) - 15} more")
+    for c in s.get("challenges", []):
+        loser = c["opponent"] if c["winner"] == c["challenger"] else c["challenger"]
+        lines.append(f":crossed_swords: **{c['winner']}** beat {loser} for {c['stake'] * 2} seeds ({c['label']})")
+    recap = s.get("recap") or {}
+    highlights = []
+    if recap.get("biggestWinner"):
+        w = recap["biggestWinner"]
+        highlights.append(f":trophy: Biggest winner: **{w['username']}** +{w['profit']}")
+    if recap.get("longshot"):
+        l = recap["longshot"]
+        highlights.append(f":dart: Longshot: **{l['username']}** hit {american_odds(l['probability'])} for {l['payout']} ({' + '.join(l['legs'])})")
+    if recap.get("worstBeat"):
+        w = recap["worstBeat"]
+        highlights.append(f":broken_heart: Worst beat: **{w['username']}**, {w['note']} ({' + '.join(w['legs'])})")
+    if highlights:
+        lines.append("")
+        lines.extend(highlights)
+    return "\n".join(lines)
+
+
+async def send_bet_result(interaction: discord.Interaction, status: int, data: dict, stake: int):
+    """Reply to a placed bet (from /bet or a quick-bet button)."""
+    if status != 201:
+        await interaction.followup.send(data.get("error", "Couldn't place that bet."), ephemeral=True)
+        return
+    who = interaction.user.name
+    if data.get("future"):
+        bet = data["bet"]
+        ends = int(datetime.fromisoformat(data["endsAt"].replace("Z", "+00:00")).timestamp())
+        embed = discord.Embed(
+            title=":crystal_ball: Futures bet placed",
+            url=f"{SITE_BASE_URL}/bets",
+            description=(
+                f"• {bet['marketTitle']}: **{bet['label']}** {american_odds(bet['probability'])}"
+                f"\n\n**{stake}** seeds pays **{bet['payout']}** when the month ends <t:{ends}:R>"
+                f"\n{who} has {data['balance']} seeds left"
+            ),
+            color=discord.Color.purple(),
+        )
+        await interaction.followup.send(embed=embed)
+        return
+    bet = data["bet"]
+    tbl = data["table"]
+    legs = "\n".join(f"• {l['marketTitle']}: **{l['label']}** {american_odds(l['probability'])}" for l in bet["legs"])
+    kind = "Parlay" if len(bet["legs"]) > 1 else "Bet"
+    embed = discord.Embed(
+        title=f"{kind} placed on table #{tbl['id']}",
+        url=table_url(tbl["id"]),
+        description=(
+            f"{legs}\n\n**{stake}** seeds at {american_odds(combined_probability(bet['legs']))} pays **{bet['payout']}**"
+            f"\n{who} has {data['balance']} seeds left"
+        ),
+        color=discord.Color.blurple(),
+    )
+    await interaction.followup.send(embed=embed)
+
+
+class StakeModal(discord.ui.Modal):
+    """Asks for a stake after someone taps a quick-bet button."""
+
+    def __init__(self, table_id: int, selection_id: str, label: str):
+        super().__init__(title=f"Bet on {label}"[:45])
+        self.table_id = table_id
+        self.selection_id = selection_id
+        self.stake = discord.ui.TextInput(label="Seeds to bet", placeholder="100", max_length=7)
+        self.add_item(self.stake)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            stake = int(str(self.stake.value).replace(",", "").strip())
+        except ValueError:
+            await interaction.response.send_message("The stake has to be a whole number of seeds.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        status, data = await bot_api("POST", "/bets", {
+            "username": interaction.user.name,
+            "tableId": self.table_id,
+            "selections": [self.selection_id],
+            "stake": stake,
+        })
+        await send_bet_result(interaction, status, data, stake)
+
+
+class QuickBetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"qb:(?P<table>\d+):(?P<sel>.+)"):
+    """A 'to win' button on the /startgame post. Survives bot restarts."""
+
+    def __init__(self, table_id: int, selection_id: str, label: str = "Bet"):
+        super().__init__(discord.ui.Button(
+            label=label[:80], style=discord.ButtonStyle.primary, custom_id=f"qb:{table_id}:{selection_id}"[:100],
+        ))
+        self.table_id = table_id
+        self.selection_id = selection_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["table"]), match["sel"], item.label or "Bet")
+
+    async def callback(self, interaction: discord.Interaction):
+        name = (self.item.label or "this").rsplit(" ", 1)[0]
+        await interaction.response.send_modal(StakeModal(self.table_id, self.selection_id, name))
+
+
+class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ch:(?P<id>\d+):(?P<action>accept|decline)"):
+    """Accept or decline on a /challenge post. Only the opponent can use them."""
+
+    def __init__(self, challenge_id: int, action: str):
+        accept = action == "accept"
+        super().__init__(discord.ui.Button(
+            label="Accept" if accept else "Decline",
+            style=discord.ButtonStyle.success if accept else discord.ButtonStyle.secondary,
+            custom_id=f"ch:{challenge_id}:{action}",
+        ))
+        self.challenge_id = challenge_id
+        self.action = action
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["id"]), match["action"])
+
+    async def callback(self, interaction: discord.Interaction):
+        accept = self.action == "accept"
+        status, data = await bot_api("POST", f"/challenges/{self.challenge_id}", {
+            "username": interaction.user.name,
+            "accept": accept,
+        })
+        if status != 200:
+            await interaction.response.send_message(data.get("error", "Couldn't answer that challenge."), ephemeral=True)
+            return
+        c = data["challenge"]
+        verdict = (
+            f":handshake: **{c['opponent']}** accepted! {c['stake'] * 2} seeds on the line."
+            if accept else f":no_entry_sign: **{c['opponent']}** declined. {c['challenger']} got their {c['stake']} seeds back."
+        )
+        await interaction.response.edit_message(view=None)
+        await interaction.followup.send(verdict)
 
 
 @bot.tree.command(name="startgame", description="Starting a game? Open betting so everyone can get their bets in")
@@ -701,6 +896,10 @@ async def startgame_command(
         if m:
             s0 = m["selections"][0]
             extras.append(f"{m['title']}: {s0['label']} {american_odds(s0['probability'])}")
+    pick = lock_of_the_night(board)
+    if pick:
+        m, s = pick
+        extras.append(f"\n:lock: **Lock of the night:** {m['title']}: **{s['label']}** {american_odds(s['probability'])}")
 
     embed = discord.Embed(
         title=f":game_die: Game starting! Table #{table['id']}: {table_names(table)}",
@@ -709,73 +908,110 @@ async def startgame_command(
             ("This lineup already had a table open, so bet on this one.\n\n" if data.get("existing") else "")
             + "**To win**\n" + "\n".join(lines)
             + "\n\n" + "\n".join(extras)
-            + f"\n\nBets lock <t:{locks}:R>. Use `/bet` to get yours in, or tap the title for the full board."
+            + f"\n\nBets lock <t:{locks}:R>. Tap a name to bet on them to win, use `/bet` for everything else"
+            + ", or `/challenge` someone head to head."
         ),
         color=discord.Color.green(),
     )
-    embed.set_footer(text="Play money only. Everyone starts with 1,000 seeds.")
+    embed.set_footer(text="Play money only. Players can only bet on themselves. Lines move as bets come in.")
+    view = discord.ui.View(timeout=None)
+    for s in winner["selections"]:
+        view.add_item(QuickBetButton(table["id"], s["id"], f"{s['label']} {american_odds(s['probability'])}"))
     # Ping the players who were tagged so they see it
     mentions = " ".join(u.mention for u in (player1, player2, player3, player4, player5) if u)
-    await interaction.followup.send(content=mentions or None, embed=embed)
+    await interaction.followup.send(content=mentions or None, embed=embed, view=view)
 
 
-async def announce_locks_loop():
-    """Post in the table's channel when betting closes on its own timer."""
+async def announcements_loop():
+    """Post when betting closes on its timer, results of website uploads, and season champions."""
     await bot.wait_until_ready()
     while not bot.is_closed():
         try:
             status, data = await bot_api("GET", "/tables/locked")
             for table in data.get("tables", []) if status == 200 else []:
-                channel = None
-                if table.get("channelId"):
-                    channel = bot.get_channel(int(table["channelId"]))
-                    if channel is None:
-                        try:
-                            channel = await bot.fetch_channel(int(table["channelId"]))
-                        except discord.HTTPException:
-                            channel = None
+                channel = await channel_by_id(table.get("channelId"))
                 if channel is not None:
                     bets = table["bets"]
                     staked = sum(b["stake"] for b in bets)
+                    accepted = [c for c in table.get("challenges", []) if c["status"] == "accepted"]
+                    duels = f", {len(accepted)} {'challenge' if len(accepted) == 1 else 'challenges'}" if accepted else ""
                     await channel.send(
                         f":lock: Bets are locked on table #{table['id']} ({table_names(table)}): "
-                        f"{len(bets)} {'bet' if len(bets) == 1 else 'bets'}, {staked} seeds riding. "
+                        f"{len(bets)} {'bet' if len(bets) == 1 else 'bets'}{duels}, {staked} seeds riding. "
                         f"Good luck! Everything settles when the scoresheet is uploaded."
                     )
                 await bot_api("POST", "/tables/locked", {"id": table["id"]})
                 _tables_cache["at"] = 0
+
+            status, data = await bot_api("GET", "/tables/settled")
+            for s in data.get("tables", []) if status == 200 else []:
+                channel = await channel_by_id(s.get("channelId"))
+                if channel is not None and (s["bets"] or s["challenges"]):
+                    await channel.send(format_settlement(s, s.get("names")))
+                await bot_api("POST", "/tables/settled", {"id": s["tableId"]})
+
+            status, data = await bot_api("GET", "/seasons/announce")
+            for season in data.get("seasons", []) if status == 200 else []:
+                channel = await channel_by_id(data.get("channelId"))
+                if channel is not None:
+                    rows = season["standings"]
+                    if season["champion"]:
+                        podium = "\n".join(
+                            f"{[':first_place:', ':second_place:', ':third_place:'][i]} **{r['username']}** {r['balance']:,} seeds"
+                            for i, r in enumerate(rows[:3])
+                        )
+                        text = (
+                            f":crown: **The {season['label']} season is over!** **{season['champion']}** is champion "
+                            f"with {season['balance']:,} seeds.\n\n{podium}\n\nEveryone is back to 1,000 seeds. New month, new season. Good luck!"
+                        )
+                    else:
+                        text = f":calendar: The {season['label']} season is over. Nobody bet, so no champion. Everyone starts the new month at 1,000 seeds."
+                    await channel.send(text)
+                await bot_api("POST", "/seasons/announce", {"season": season["season"]})
         except Exception as e:  # keep the loop alive through API hiccups
-            print(f"announce_locks_loop error: {e}")
+            print(f"announcements_loop error: {e}")
         await asyncio.sleep(30)
 
 
 async def selection_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    """Lines from the table being bet on, filtered by what's typed."""
+    """Lines from the open table, then this month's futures, filtered by what's typed."""
     try:
         tables = await bettable_tables()
     except Exception:
-        return []
+        tables = []
     table_id = getattr(interaction.namespace, "table", None)
     table = next((t for t in tables if t["id"] == table_id), None) if table_id else (tables[0] if tables else None)
-    if not table:
-        return []
     needle = current.lower().strip()
     choices = []
-    for m in table["board"]["markets"]:
-        for s in m["selections"]:
-            name = f"{m['title']}: {s['label']} ({american_odds(s['probability'])})"
-            if needle and needle not in name.lower():
-                continue
-            choices.append(app_commands.Choice(name=name[:100], value=s["id"][:100]))
-            if len(choices) == 25:
-                return choices
+
+    def add(name: str, value: str) -> bool:
+        if needle and needle not in name.lower():
+            return False
+        choices.append(app_commands.Choice(name=name[:100], value=value[:100]))
+        return len(choices) == 25
+
+    if table:
+        for m in table["board"]["markets"]:
+            for s in m["selections"]:
+                if add(f"{m['title']}: {s['label']} ({american_odds(s['probability'])})", s["id"]):
+                    return choices
+    # Futures only appear for /bet, and when there's no table or you search for them
+    if interaction.command and interaction.command.name == "bet" and (not table or needle):
+        try:
+            board = await futures_board()
+        except Exception:
+            board = None
+        for m in (board or {}).get("markets", []):
+            for s in m["selections"]:
+                if add(f"Futures · {m['title']}: {s['label']} ({american_odds(s['probability'])})", s["id"]):
+                    return choices
     return choices
 
 
-@bot.tree.command(name="bet", description="Bet seeds on the open table (add picks 2-4 for a parlay)")
+@bot.tree.command(name="bet", description="Bet seeds on the open game (picks 2-4 make a parlay) or on this month's futures")
 @app_commands.describe(
     stake="Seeds to bet",
-    pick1="A line to bet on (start typing to search)",
+    pick1="A line to bet on (start typing to search; type 'futures' for month-long bets)",
     pick2="Parlay leg (optional)",
     pick3="Parlay leg (optional)",
     pick4="Parlay leg (optional)",
@@ -799,26 +1035,77 @@ async def bet_command(
         "selections": picks,
         "stake": stake,
     })
-    if status != 201:
-        await interaction.followup.send(data.get("error", "Couldn't place that bet."))
-        return
+    _futures_cache["at"] = 0
+    await send_bet_result(interaction, status, data, stake)
 
-    bet = data["bet"]
+
+@bot.tree.command(name="challenge", description="Bet someone head to head: you back a line, they take the other side")
+@app_commands.describe(
+    opponent="Who you're challenging",
+    stake="Seeds each of you puts up (winner takes both)",
+    pick="The line you're backing (start typing to search)",
+    table="Table number, if more than one is open",
+)
+@app_commands.autocomplete(pick=selection_autocomplete)
+async def challenge_command(
+    interaction: discord.Interaction,
+    opponent: discord.User,
+    stake: app_commands.Range[int, 1, 1_000_000],
+    pick: str,
+    table: Optional[int] = None,
+):
+    await interaction.response.defer()
+    if opponent.bot:
+        await interaction.followup.send("Bots don't bet.", ephemeral=True)
+        return
+    status, data = await bot_api("POST", "/challenges", {
+        "challenger": interaction.user.name,
+        "opponent": opponent.name,
+        "tableId": table,
+        "selection": pick,
+        "stake": stake,
+    })
+    if status != 201:
+        await interaction.followup.send(data.get("error", "Couldn't create that challenge."), ephemeral=True)
+        return
+    c = data["challenge"]
     tbl = data["table"]
-    combined = 1.0
-    for leg in bet["legs"]:
-        combined *= min(max(leg["probability"], 0.01), 0.99)
-    legs = "\n".join(f"• {l['marketTitle']}: **{l['label']}** {american_odds(l['probability'])}" for l in bet["legs"])
-    kind = "Parlay" if len(bet["legs"]) > 1 else "Bet"
     embed = discord.Embed(
-        title=f"{kind} placed on table #{tbl['id']}",
+        title=f":crossed_swords: Challenge on table #{tbl['id']}",
         url=table_url(tbl["id"]),
         description=(
-            f"{legs}\n\n**{stake}** seeds at {american_odds(combined)} pays **{bet['payout']}**"
-            f"\n{interaction.user.name} has {data['balance']} seeds left"
+            f"**{interaction.user.name}** says **{c['marketTitle']}: {c['label']}**.\n"
+            f"**{opponent.name}**, you'd be taking the other side.\n\n"
+            f"{c['stake']} seeds each, winner takes **{c['stake'] * 2}**. Accept before betting locks."
         ),
-        color=discord.Color.blurple(),
+        color=discord.Color.red(),
     )
+    view = discord.ui.View(timeout=None)
+    view.add_item(ChallengeButton(c["id"], "accept"))
+    view.add_item(ChallengeButton(c["id"], "decline"))
+    await interaction.followup.send(content=opponent.mention, embed=embed, view=view)
+
+
+@bot.tree.command(name="futures", description="This month's futures: top rating, most games, most wins")
+async def futures_command(interaction: discord.Interaction):
+    await interaction.response.defer()
+    board = await futures_board(force=True)
+    if not board or not board.get("markets"):
+        await interaction.followup.send("No futures right now. Not enough people have played recently.")
+        return
+    ends = int(datetime.fromisoformat(board["endsAt"].replace("Z", "+00:00")).timestamp())
+    embed = discord.Embed(
+        title=f":crystal_ball: {board['label']} futures",
+        url=f"{SITE_BASE_URL}/bets",
+        description=f"Settles when the month ends <t:{ends}:R>. Bet with `/bet` and type the player's name or 'futures'.",
+        color=discord.Color.purple(),
+    )
+    for m in board["markets"]:
+        embed.add_field(
+            name=m["title"],
+            value="\n".join(f"{s['label']} **{american_odds(s['probability'])}**" for s in m["selections"][:6]),
+            inline=False,
+        )
     await interaction.followup.send(embed=embed)
 
 
@@ -843,44 +1130,86 @@ async def lock_command(interaction: discord.Interaction, table: Optional[int] = 
     )
 
 
-@bot.tree.command(name="mybets", description="Your seeds and recent bets")
+def badges(standing: Optional[dict], achievements: list) -> str:
+    if not standing:
+        return ""
+    emoji = {a["id"]: a["emoji"] for a in achievements}
+    return "".join(emoji.get(a, "") for a in standing.get("achievements", []))
+
+
+@bot.tree.command(name="mybets", description="Your seeds, stats, achievements and recent bets")
 async def mybets_command(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
-    async with aiohttp.ClientSession() as session:
-        async with session.get(
-            f"{API_BASE_URL}/bets", params={"username": interaction.user.name}, timeout=aiohttp.ClientTimeout(total=30)
-        ) as resp:
-            data = await resp.json()
+    data = await public_api("/bets", {"username": interaction.user.name})
+    me = interaction.user.name.lower()
     icons = {"won": ":moneybag:", "lost": ":x:", "open": ":hourglass:", "void": ":leftwards_arrow_with_hook:"}
     lines = []
-    for b in data.get("bets", [])[:8]:
+    for b in data.get("bets", [])[:6]:
         picks = " + ".join(l["label"] for l in b["legs"])
         result = {"won": f"+{b['payout'] - b['stake']}", "lost": f"-{b['stake']}", "open": f"{b['stake']} to win {b['payout']}", "void": "refunded"}[b["status"]]
         lines.append(f"{icons[b['status']]} #{b['tableId']} {picks}: {result}")
+    for f in data.get("futures", [])[:3]:
+        result = {"won": f"+{f['payout'] - f['stake']}", "lost": f"-{f['stake']}", "open": f"{f['stake']} to win {f['payout']}"}[f["status"]]
+        lines.append(f":crystal_ball: {f['marketTitle']}: {f['label']}: {result}")
+    for c in data.get("challenges", [])[:3]:
+        other = c["opponent"] if c["challenger"] == me else c["challenger"]
+        if c["status"] == "settled":
+            result = f"won {c['stake'] * 2}" if c["winner"] == me else f"lost {c['stake']}"
+        else:
+            result = c["status"]
+        lines.append(f":crossed_swords: vs {other} ({c['label']}): {result}")
+
+    s = data.get("standing")
+    stats = []
+    if s:
+        if s.get("winRate") is not None:
+            stats.append(f"{s['won']}-{s['lost']} ({round(s['winRate'] * 100)}%)")
+        stats.append(f"all-time {'+' if s['profit'] >= 0 else ''}{s['profit']}")
+        if s.get("currentStreak", 0) >= 2:
+            stats.append(f":fire: {s['currentStreak']} straight")
+        if s.get("style"):
+            stats.append(s["style"])
+    unlocked = {a for a in (s or {}).get("achievements", [])}
+    trophies = " ".join(f"{a['emoji']} {a['name']}" for a in data.get("achievements", []) if a["id"] in unlocked)
+
+    season = data.get("season", {})
     embed = discord.Embed(
-        title=f"{data.get('balance', 0)} seeds",
-        description="\n".join(lines) or "No bets yet. Start a game with `/startgame`, then `/bet`.",
+        title=f"{data.get('balance', 0):,} seeds",
+        description=(" · ".join(stats) + "\n\n" if stats else "") + ("\n".join(lines) or "No bets yet. Start a game with `/startgame`, then `/bet`."),
         color=discord.Color.gold(),
     )
+    if trophies:
+        embed.add_field(name="Achievements", value=trophies, inline=False)
+    if season.get("label"):
+        embed.set_footer(text=f"{season['label']} season")
     await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-@bot.tree.command(name="seeds", description="Who's up and who's down in seeds")
+@bot.tree.command(name="seeds", description="This month's seed standings")
 async def seeds_command(interaction: discord.Interaction):
     await interaction.response.defer()
-    async with aiohttp.ClientSession() as session:
-        async with session.get(f"{API_BASE_URL}/bets", timeout=aiohttp.ClientTimeout(total=30)) as resp:
-            data = await resp.json()
-    rows = data.get("standings", [])
+    data = await public_api("/bets")
+    rows = [r for r in data.get("standings", []) if r["bets"] or r["balance"] != 1000]
+    season = data.get("season", {})
     if not rows:
-        await interaction.followup.send("Nobody has bet yet. Start a game with `/startgame`.")
+        await interaction.followup.send("Nobody has bet this month. Start a game with `/startgame`.")
         return
     medals = [":first_place:", ":second_place:", ":third_place:"]
     lines = []
     for i, r in enumerate(rows[:10]):
         rank = medals[i] if i < 3 else f"{i + 1}."
-        lines.append(f"{rank} **{r['username']}** {r['balance']} seeds · {r['won']}-{r['lost']}")
-    embed = discord.Embed(title="Seed standings", url=f"{SITE_BASE_URL}/bets", description="\n".join(lines), color=discord.Color.gold())
+        streak = f" :fire:{r['currentStreak']}" if r.get("currentStreak", 0) >= 3 else ""
+        lines.append(f"{rank} **{r['username']}** {r['balance']:,} seeds · {r['won']}-{r['lost']}{streak} {badges(r, data.get('achievements', []))}")
+    ends = season.get("endsAt")
+    footer = ""
+    if ends:
+        footer = f"\n\nSeason ends <t:{int(datetime.fromisoformat(ends.replace('Z', '+00:00')).timestamp())}:R>; everyone resets to 1,000."
+    embed = discord.Embed(
+        title=f"{season.get('label', 'Seed')} standings",
+        url=f"{SITE_BASE_URL}/bets",
+        description="\n".join(lines) + footer,
+        color=discord.Color.gold(),
+    )
     await interaction.followup.send(embed=embed)
 
 
