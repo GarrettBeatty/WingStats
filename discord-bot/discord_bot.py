@@ -34,6 +34,9 @@ HEALTH_PORT = int(os.getenv("HEALTH_PORT", "8080"))
 PLAYER_CACHE_SECONDS = 300
 SITE_BASE_URL = os.getenv("SITE_BASE_URL", "https://wingstats.beatty.codes")
 GIPHY_API_KEY = os.getenv("GIPHY_API_KEY", "")
+# Slash commands are registered for this server only, so changes show up as
+# soon as the bot restarts (global commands can take up to an hour).
+GUILD_ID = int(os.getenv("DISCORD_GUILD_ID", "993961947483615433"))
 
 
 def american_odds(probability: float) -> str:
@@ -122,6 +125,11 @@ class WingStatsBot(discord.Client):
         await start_health_server()
         await self.refresh_player_mappings(force=True)
         self.loop.create_task(announce_locks_loop())
+        guild = discord.Object(id=GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        await self.tree.sync(guild=guild)
+        # Remove the old global copies so each command shows up once
+        self.tree.clear_commands(guild=None)
         await self.tree.sync()
         print("Slash commands synced!")
 
