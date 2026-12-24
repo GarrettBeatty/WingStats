@@ -108,6 +108,7 @@ The deploy command applies any new D1 migrations, then builds the site and both 
 - **@WingStats + image**: parse a Wingspan scorecard and record the game
 - `/stats <player>`: get stats for a player
 - `/leaderboard`: show the top 10 players
+- `/odds @a @b [@c @d @e]`: each player's chance to win tonight (or type names in `others`)
 - `/recent [count]`: show recent games
 - `/register <name>`: register your Discord username to a Wingspan name
 - `/mynames`: show your registered Wingspan names

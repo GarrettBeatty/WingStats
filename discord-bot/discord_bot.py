@@ -487,6 +487,94 @@ async def stats_command(
         await interaction.followup.send(f"Error fetching stats: {str(e)}")
 
 
+@bot.tree.command(name="odds", description="Who's favored tonight? Each player's chance to win")
+@app_commands.describe(
+    player1="First player",
+    player2="Second player",
+    player3="Third player (optional)",
+    player4="Fourth player (optional)",
+    player5="Fifth player (optional)",
+    others="Or type names, comma-separated (Discord usernames or Wingspan names)",
+)
+async def odds_command(
+    interaction: discord.Interaction,
+    player1: Optional[discord.User] = None,
+    player2: Optional[discord.User] = None,
+    player3: Optional[discord.User] = None,
+    player4: Optional[discord.User] = None,
+    player5: Optional[discord.User] = None,
+    others: Optional[str] = None,
+):
+    await interaction.response.defer()
+
+    names = [u.name.lower() for u in (player1, player2, player3, player4, player5) if u]
+    if others:
+        names += [n.strip().lstrip("@") for n in others.split(",") if n.strip()]
+    # Keep order, drop repeats
+    names = list(dict.fromkeys(names))
+
+    if len(names) < 2:
+        await interaction.followup.send("Pick at least two players, e.g. `/odds player1:@alex player2:@sam`.")
+        return
+    if len(names) > 5:
+        await interaction.followup.send("Wingspan seats at most 5 players.")
+        return
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(
+                f"{API_BASE_URL}/odds",
+                params={"players": ",".join(names)},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                data = await resp.json()
+                if resp.status != 200:
+                    await interaction.followup.send(data.get("error", "Failed to compute odds."))
+                    return
+
+        players = data.get("players", [])
+        medals = [":first_place:", ":second_place:", ":third_place:"]
+        lines = []
+        for i, p in enumerate(players):
+            filled = round(p["winChance"] / 10)
+            bar = "█" * filled + "░" * (10 - filled)
+            if p["games"] == 0:
+                note = "no games yet"
+            else:
+                note = f"{p['rating']}{'?' if p['provisional'] else ''}"
+            prefix = medals[i] if i < len(medals) else "▫️"
+            lines.append(f"{prefix} **{p['name']}** `{bar}` **{p['winChance']}%** ({note})")
+
+        fav = players[0]
+        embed = discord.Embed(
+            title=f"Matchup odds: {fav['name']} is the favorite",
+            description="\n".join(lines),
+            color=discord.Color.gold(),
+        )
+
+        same = data.get("sameTableGames", 0)
+        if same:
+            record = " · ".join(f"{p['name']} {p['together']['wins']}" for p in players)
+            embed.add_field(
+                name=f"This exact table: {same} {'game' if same == 1 else 'games'}",
+                value=f"Wins: {record}",
+                inline=False,
+            )
+        else:
+            embed.add_field(name="This exact table", value="First time with this lineup!", inline=False)
+
+        if any(p["provisional"] for p in players):
+            embed.set_footer(text="? = under 10 games, so that rating is still settling")
+
+        page_names = ",".join(quote(p["name"], safe="") for p in players)
+        embed.url = f"{SITE_BASE_URL}/odds?players={page_names}"
+
+        await interaction.followup.send(embed=embed)
+
+    except Exception as e:
+        await interaction.followup.send(f"Error computing odds: {str(e)}")
+
+
 @bot.tree.command(name="leaderboard", description="Show the WingStats leaderboard")
 async def leaderboard_command(interaction: discord.Interaction):
     await interaction.response.defer()
