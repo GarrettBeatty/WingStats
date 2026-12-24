@@ -55,3 +55,6 @@ __pycache__/
 # Cloudflare local secrets and one-off exports
 .dev.vars
 dynamo-export.sql
+
+# Local ScoreBird checkout (the Dockerfile clones it at build time)
+/scorebird-service/ScoreBird/
