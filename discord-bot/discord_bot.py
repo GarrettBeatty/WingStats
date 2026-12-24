@@ -364,6 +364,10 @@ async def on_message(message: discord.Message):
                     await message.channel.send(format_settlement(settled)[:2000])
                 # Posted here, so the announcements loop doesn't post it again
                 await bot_api("POST", "/tables/settled", {"id": settled["tableId"]})
+            duels = game_response.get("duels") or []
+            if duels:
+                await message.channel.send("\n".join(format_challenge_result({**d, "kind": "duel"}) for d in duels)[:2000])
+                await bot_api("POST", "/challenges/settled", {"ids": [d["id"] for d in duels]})
 
             if manual_entry_players:
                 names = ", ".join(f"**{n}**" for n in manual_entry_players)
@@ -697,6 +701,20 @@ def lock_of_the_night(board: dict) -> Optional[tuple[dict, dict]]:
     return best
 
 
+def format_challenge_result(c: dict) -> str:
+    """One line for a settled duel or futures challenge."""
+    pot = c["stake"] * 2
+    if c.get("kind") == "duel":
+        if not c.get("winner"):
+            return f":handshake: **{c['challenger']}** and **{c['opponent']}** tied! Duel's a push, {c['stake']} seeds back each."
+        loser = c["opponent"] if c["winner"] == c["challenger"] else c["challenger"]
+        scores = c.get("scores") or {}
+        score = f" ({scores[c['winner']]}-{scores[loser]})" if c["winner"] in scores and loser in scores else ""
+        return f":crossed_swords: **{c['winner']}** won the duel with **{loser}**{score} and takes {pot} seeds"
+    loser = c["opponent"] if c["winner"] == c["challenger"] else c["challenger"]
+    return f":crystal_ball: **{c['winner']}** beat {loser} on {c['marketTitle']}: {c['label']} for {pot} seeds"
+
+
 def format_settlement(s: dict, names: Optional[str] = None) -> str:
     """The results post: every bet and challenge, then the highlights."""
     lines = [f"**Table #{s['tableId']} results**" + (f" ({names})" if names else "")]
@@ -839,7 +857,8 @@ class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ch:(
             return
         c = data["challenge"]
         verdict = (
-            f":handshake: **{c['opponent']}** accepted! {c['stake'] * 2} seeds on the line."
+            f":handshake: **{c['opponent']}** accepted! {c['stake'] * 2} seeds on the line"
+            + {"duel": ". Settles on your next game together.", "future": ". Settles when the month ends."}.get(c.get("kind"), ".")
             if accept else f":no_entry_sign: **{c['opponent']}** declined. {c['challenger']} got their {c['stake']} seeds back."
         )
         await interaction.response.edit_message(view=None)
@@ -952,6 +971,18 @@ async def announcements_loop():
                     await channel.send(format_settlement(s, s.get("names")))
                 await bot_api("POST", "/tables/settled", {"id": s["tableId"]})
 
+            status, data = await bot_api("GET", "/challenges/settled")
+            results = data.get("challenges", []) if status == 200 else []
+            by_channel: dict = {}
+            for c in results:
+                by_channel.setdefault(c.get("channelId"), []).append(c)
+            for channel_id, items in by_channel.items():
+                channel = await channel_by_id(channel_id)
+                if channel is not None:
+                    await channel.send("\n".join(format_challenge_result(c) for c in items)[:2000])
+            if results:
+                await bot_api("POST", "/challenges/settled", {"ids": [c["id"] for c in results]})
+
             status, data = await bot_api("GET", "/seasons/announce")
             for season in data.get("seasons", []) if status == 200 else []:
                 channel = await channel_by_id(data.get("channelId"))
@@ -997,8 +1028,8 @@ async def selection_autocomplete(interaction: discord.Interaction, current: str)
             for s in m["selections"]:
                 if add(f"{m['title']}: {s['label']} ({american_odds(s['probability'])})", s["id"]):
                     return choices
-    # Futures only appear for /bet, and when there's no table or you search for them
-    if interaction.command and interaction.command.name == "bet" and (not table or needle):
+    # Futures show when there's no table or you search for them
+    if interaction.command and interaction.command.name in ("bet", "challenge") and (not table or needle):
         try:
             board = await futures_board()
         except Exception:
@@ -1041,11 +1072,11 @@ async def bet_command(
     await send_bet_result(interaction, status, data, stake)
 
 
-@bot.tree.command(name="challenge", description="Bet someone head to head: you back a line, they take the other side")
+@bot.tree.command(name="challenge", description="Bet someone head to head. No pick: you outscore them in your next game together")
 @app_commands.describe(
     opponent="Who you're challenging",
     stake="Seeds each of you puts up (winner takes both)",
-    pick="The line you're backing (start typing to search)",
+    pick="Optional: a line you're backing, from an open game or this month's futures. Leave empty to duel on your next game",
     table="Table number, if more than one is open",
 )
 @app_commands.autocomplete(pick=selection_autocomplete)
@@ -1053,7 +1084,7 @@ async def challenge_command(
     interaction: discord.Interaction,
     opponent: discord.User,
     stake: app_commands.Range[int, 1, 1_000_000],
-    pick: str,
+    pick: Optional[str] = None,
     table: Optional[int] = None,
 ):
     await interaction.response.defer()
@@ -1066,22 +1097,39 @@ async def challenge_command(
         "tableId": table,
         "selection": pick,
         "stake": stake,
+        "channelId": str(interaction.channel_id) if interaction.channel_id else None,
     })
     if status != 201:
         await interaction.followup.send(data.get("error", "Couldn't create that challenge."), ephemeral=True)
         return
     c = data["challenge"]
-    tbl = data["table"]
-    embed = discord.Embed(
-        title=f":crossed_swords: Challenge on table #{tbl['id']}",
-        url=table_url(tbl["id"]),
-        description=(
-            f"**{interaction.user.name}** says **{c['marketTitle']}: {c['label']}**.\n"
-            f"**{opponent.name}**, you'd be taking the other side.\n\n"
-            f"{c['stake']} seeds each, winner takes **{c['stake'] * 2}**. Accept before betting locks."
-        ),
-        color=discord.Color.red(),
-    )
+    p = data.get("probability")
+    me, them = interaction.user.name, opponent.name
+    pot = f"{c['stake']} seeds each, winner takes **{c['stake'] * 2}**."
+    if c["kind"] == "duel":
+        odds = f"\nThe model gives {me} a {round(p * 100)}% chance head to head." if p is not None else ""
+        title = ":crossed_swords: Duel!"
+        body = (
+            f"**{me}** bets they outscore **{them}** in their next game together.{odds}\n\n"
+            f"{pot} Settles on the next game you both play, and a tie refunds you both. Accept within a day."
+        )
+        url = None
+    elif c["kind"] == "future":
+        odds = f" ({american_odds(p)})" if p is not None else ""
+        title = ":crossed_swords: Futures challenge"
+        body = (
+            f"**{me}** says **{c['marketTitle']}: {c['label']}**{odds}.\n**{them}**, you'd be taking the field.\n\n"
+            f"{pot} Settles when the month ends. Accept within a day."
+        )
+        url = f"{SITE_BASE_URL}/bets"
+    else:
+        title = f":crossed_swords: Challenge on table #{c['tableId']}"
+        body = (
+            f"**{me}** says **{c['marketTitle']}: {c['label']}**.\n**{them}**, you'd be taking the other side.\n\n"
+            f"{pot} Accept before betting locks."
+        )
+        url = table_url(c["tableId"])
+    embed = discord.Embed(title=title, url=url, description=body, color=discord.Color.red())
     view = discord.ui.View(timeout=None)
     view.add_item(ChallengeButton(c["id"], "accept"))
     view.add_item(ChallengeButton(c["id"], "decline"))
@@ -1157,6 +1205,10 @@ async def mybets_command(interaction: discord.Interaction):
         other = c["opponent"] if c["challenger"] == me else c["challenger"]
         if c["status"] == "settled":
             result = f"won {c['stake'] * 2}" if c["winner"] == me else f"lost {c['stake']}"
+        elif c["status"] == "void":
+            result = "tied, refunded" if c.get("gameId") else "called off, refunded"
+        elif c["status"] == "accepted" and c.get("kind") == "duel":
+            result = "on, next game together"
         else:
             result = c["status"]
         lines.append(f":crossed_swords: vs {other} ({c['label']}): {result}")

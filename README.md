@@ -114,7 +114,7 @@ Play-money betting (seeds). Each calendar month is a season: everyone starts wit
 
 - `/startgame @a @b [...] [minutes]`: open betting on a game that's about to start. The post has a button per player for quick bets on the winner and a "lock of the night". Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
 - `/bet <stake> <pick1> [pick2-4]`: bet on any line from the board; start typing to search. Two or more picks make a parlay. Search "futures" for month-long bets (top rating, most games, most wins)
-- `/challenge @someone <stake> <pick>`: you back a line, they take the other side, winner takes both stakes
+- `/challenge @someone <stake> [pick]`: with no pick, a duel: you bet you outscore them in your next game together (a tie refunds both). With a pick, you back a line from an open game or this month's futures and they take the other side. Winner takes both stakes; unanswered challenges are refunded after a day
 - `/futures`: this month's futures board
 - `/lock`: close betting early
 - `/mybets`: your seeds, stats, achievements and recent bets

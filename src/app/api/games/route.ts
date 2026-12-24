@@ -4,6 +4,7 @@ import { loadPlayerDirectory } from "@/lib/players";
 import { computeRatings } from "@/lib/ratings";
 import { settleForGame, type Settlement } from "@/lib/betting";
 import { housekeeping } from "@/lib/seasons";
+import { settleDuels, type SettledDuel } from "@/lib/challenges";
 
 // GET /api/games - List recent games
 export async function GET(request: NextRequest) {
@@ -69,14 +70,16 @@ export async function POST(request: NextRequest) {
 
     // Settle any open betting table for this lineup. Also best effort.
     let bets: Settlement | null = null;
+    let duels: SettledDuel[] = [];
     try {
       await housekeeping();
       bets = await settleForGame(game);
+      duels = await settleDuels(game);
     } catch (err) {
       console.error("Error settling bets:", err);
     }
 
-    return NextResponse.json({ game, ratingChanges, bets }, { status: 201 });
+    return NextResponse.json({ game, ratingChanges, bets, duels }, { status: 201 });
   } catch (error) {
     console.error("Error creating game:", error);
     return NextResponse.json(

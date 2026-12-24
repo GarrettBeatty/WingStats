@@ -15,7 +15,7 @@ import { loadPlayerDirectory, type PlayerDirectory } from "@/lib/players";
 import { participants, scoredGames } from "@/lib/analytics";
 import { computeRatings } from "@/lib/ratings";
 import type { Selection } from "@/lib/board";
-import { BetError, START_BALANCE, clamp, credit, db, debit, expireStaleTables, now } from "@/lib/betting";
+import { BetError, START_BALANCE, clamp, credit, db, debit, expireStaleTables, now, type ChallengeRow } from "@/lib/betting";
 
 const TIME_ZONE = "America/New_York";
 const DAY = 86_400_000;
@@ -292,11 +292,14 @@ export async function futureBetsFor(username: string | null, season?: string, li
 /** Settle a finished season's futures against what actually happened. */
 async function settleFutures(season: string, games: Game[], dir: PlayerDirectory) {
   const { start, end } = seasonBounds(season);
-  const { results: open } = await db()
-    .prepare("SELECT * FROM future_bets WHERE season = ? AND status = 'open'")
-    .bind(season)
-    .all<FutureBetRow>();
-  if (!open.length) return;
+  const [{ results: open }, { results: challenges }] = await Promise.all([
+    db().prepare("SELECT * FROM future_bets WHERE season = ? AND status = 'open'").bind(season).all<FutureBetRow>(),
+    db()
+      .prepare("SELECT * FROM challenges WHERE kind = 'future' AND season = ? AND status IN ('pending', 'accepted')")
+      .bind(season)
+      .all<ChallengeRow>(),
+  ]);
+  if (!open.length && !challenges.length) return;
 
   const before = games.filter((g) => new Date(g.playedAt) < end);
   const month = tally(before, dir, start, end);
@@ -316,7 +319,21 @@ async function settleFutures(season: string, games: Game[], dir: PlayerDirectory
     statements.push(db().prepare("UPDATE future_bets SET status = ?, settled_at = ? WHERE id = ?").bind(won ? "won" : "lost", at, bet.id));
     if (won) statements.push(credit(bet.username, bet.payout));
   }
-  await db().batch(statements);
+  for (const c of challenges) {
+    if (c.status === "pending") {
+      // Never accepted: refund the challenger quietly.
+      statements.push(db().prepare("UPDATE challenges SET status = 'void', settled_at = ? WHERE id = ?").bind(at, c.id));
+      statements.push(credit(c.challenger, c.stake));
+      continue;
+    }
+    const [, , kind, playerId] = c.selection_id.split(":");
+    const winner = winners[kind as MarketKind]?.has(playerId) ? c.challenger : c.opponent;
+    statements.push(
+      db().prepare("UPDATE challenges SET status = 'settled', winner = ?, settled_at = ?, announced = 0 WHERE id = ?").bind(winner, at, c.id),
+    );
+    statements.push(credit(winner, c.stake * 2));
+  }
+  if (statements.length) await db().batch(statements);
 }
 
 // ------------------------------------------------------------------ seasons

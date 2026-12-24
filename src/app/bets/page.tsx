@@ -81,6 +81,17 @@ interface TableSummary {
   challenges: { stake: number; status: string }[];
 }
 
+interface OpenChallenge {
+  id: number;
+  kind: "table" | "duel" | "future";
+  challenger: string;
+  opponent: string;
+  label: string;
+  marketTitle: string;
+  stake: number;
+  status: "pending" | "accepted";
+}
+
 const american = (p: number) => {
   const q = Math.min(Math.max(p, 0.01), 0.99);
   return q >= 0.5 ? `-${Math.round((100 * q) / (1 - q))}` : `+${Math.round((100 * (1 - q)) / q)}`;
@@ -102,6 +113,7 @@ export default function BetsPage() {
     past: PastSeason[];
     futures: Futures;
     tables: TableSummary[];
+    challenges: OpenChallenge[];
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -116,8 +128,9 @@ export default function BetsPage() {
       json<{ past: PastSeason[] }>("/api/seasons"),
       json<Futures>("/api/futures"),
       json<{ tables: TableSummary[] }>("/api/tables?recent=1"),
+      json<{ challenges: OpenChallenge[] }>("/api/challenges"),
     ])
-      .then(([b, s, f, t]) => setData({ ...b, past: s.past, futures: f, tables: t.tables }))
+      .then(([b, s, f, t, c]) => setData({ ...b, past: s.past, futures: f, tables: t.tables, challenges: c.challenges }))
       .catch(() => setError("Failed to load bets"));
   }, []);
 
@@ -130,7 +143,8 @@ export default function BetsPage() {
         <h1 className="text-3xl font-bold tracking-tight">Seeds</h1>
         <p className="text-muted-foreground">
           Play-money betting on the <Link href="/odds" className="underline">sportsbook board</Link>. Start a game with{" "}
-          <code>/startgame</code> in Discord, bet with <code>/bet</code> or the buttons, and <code>/challenge</code> a friend.
+          <code>/startgame</code> in Discord, bet with <code>/bet</code> or the buttons, and <code>/challenge</code> a friend
+          (leave the pick empty to duel on your next game together).
           Bets settle when the scoresheet is uploaded.
         </p>
       </div>
@@ -235,6 +249,31 @@ export default function BetsPage() {
                 </ul>
               </div>
             )}
+          </CardContent>
+        </Card>
+      )}
+
+      {data && data.challenges.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Open challenges</CardTitle>
+            <CardDescription>Duels settle on the next game both players are in; futures challenges when the month ends.</CardDescription>
+          </CardHeader>
+          <CardContent className="divide-y">
+            {data.challenges.map((c) => (
+              <div key={c.id} className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-sm">
+                <span>
+                  ⚔️ <span className="font-medium">{c.challenger}</span> vs <span className="font-medium">{c.opponent}</span>
+                  <span className="text-muted-foreground">
+                    {" "}
+                    · {c.kind === "duel" ? "next game together" : `${c.marketTitle}: ${c.label}`}
+                  </span>
+                </span>
+                <span className="text-muted-foreground">
+                  {c.stake * 2} seeds · {c.status === "pending" ? `waiting on ${c.opponent}` : "on"}
+                </span>
+              </div>
+            ))}
           </CardContent>
         </Card>
       )}

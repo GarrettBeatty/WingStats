@@ -71,9 +71,13 @@ export interface BetRow {
   settled_at: string | null;
 }
 
+export type ChallengeKind = "table" | "duel" | "future";
+
 export interface ChallengeRow {
   id: number;
-  table_id: number;
+  kind: ChallengeKind;
+  table_id: number | null;
+  season: string | null;
   challenger: string;
   opponent: string;
   selection_id: string;
@@ -83,7 +87,11 @@ export interface ChallengeRow {
   status: "pending" | "accepted" | "declined" | "settled" | "void";
   winner: string | null;
   created_at: string;
+  accepted_at: string | null;
   settled_at: string | null;
+  game_id: string | null;
+  channel_id: string | null;
+  announced: number;
 }
 
 export interface Leg {
@@ -108,7 +116,9 @@ export interface BetView {
 
 export interface ChallengeView {
   id: number;
-  tableId: number;
+  kind: ChallengeKind;
+  tableId: number | null;
+  season: string | null;
   challenger: string;
   opponent: string;
   selectionId: string;
@@ -117,6 +127,10 @@ export interface ChallengeView {
   stake: number;
   status: ChallengeRow["status"];
   winner: string | null;
+  createdAt: string;
+  settledAt: string | null;
+  /** The game that settled a duel. */
+  gameId: string | null;
 }
 
 export interface TableView {
@@ -155,7 +169,9 @@ export function betView(r: BetRow): BetView {
 export function challengeView(r: ChallengeRow): ChallengeView {
   return {
     id: r.id,
+    kind: r.kind,
     tableId: r.table_id,
+    season: r.season,
     challenger: r.challenger,
     opponent: r.opponent,
     selectionId: r.selection_id,
@@ -164,6 +180,9 @@ export function challengeView(r: ChallengeRow): ChallengeView {
     stake: r.stake,
     status: r.status,
     winner: r.winner,
+    createdAt: r.created_at,
+    settledAt: r.settled_at,
+    gameId: r.game_id,
   };
 }
 
@@ -249,8 +268,38 @@ export async function debit(username: string, stake: number) {
 export const credit = (username: string, amount: number) =>
   db().prepare("UPDATE bettors SET balance = balance + ? WHERE username = ?").bind(amount, username);
 
+/** A challenge nobody answered within a day is called off. */
+const CHALLENGE_PENDING_HOURS = 24;
+/** An accepted duel with no game together this long is called off. */
+const DUEL_ACCEPTED_DAYS = 7;
+
+/** Call off duels and futures challenges that went nowhere, refunding the stakes. */
+async function expireStaleChallenges() {
+  const at = now();
+  const pendingCutoff = new Date(Date.now() - CHALLENGE_PENDING_HOURS * 3600_000).toISOString();
+  const duelCutoff = new Date(Date.now() - DUEL_ACCEPTED_DAYS * 86400_000).toISOString();
+  const { results } = await db()
+    .prepare(
+      `SELECT * FROM challenges WHERE kind != 'table' AND (
+         (status = 'pending' AND created_at < ?1) OR (kind = 'duel' AND status = 'accepted' AND accepted_at < ?2))`,
+    )
+    .bind(pendingCutoff, duelCutoff)
+    .all<ChallengeRow>();
+  for (const c of results) {
+    const res = await db()
+      .prepare("UPDATE challenges SET status = 'void', settled_at = ? WHERE id = ? AND status = ?")
+      .bind(at, c.id, c.status)
+      .run();
+    if (!res.meta.changes) continue;
+    const refunds = [credit(c.challenger, c.stake)];
+    if (c.status === "accepted") refunds.push(credit(c.opponent, c.stake));
+    await db().batch(refunds);
+  }
+}
+
 /** Void tables that never got a game, refunding their bets and challenges. */
 export async function expireStaleTables() {
+  await expireStaleChallenges();
   const cutoff = new Date(Date.now() - EXPIRE_HOURS * 3600_000).toISOString();
   const { results } = await db()
     .prepare("SELECT id FROM bet_tables WHERE status = 'open' AND created_at < ?")
@@ -416,6 +465,7 @@ export async function createChallenge(
   tableId: number | null,
   selectionId: string,
   stake: number,
+  channelId: string | null = null,
 ): Promise<{ challenge: ChallengeView; balance: number; table: TableView }> {
   await expireStaleTables();
   const c = challenger.toLowerCase();
@@ -437,28 +487,36 @@ export async function createChallenge(
   const balance = await debit(c, stake);
   const created = await db()
     .prepare(
-      "INSERT INTO challenges (table_id, challenger, opponent, selection_id, label, market_title, stake, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+      "INSERT INTO challenges (kind, table_id, challenger, opponent, selection_id, label, market_title, stake, created_at, channel_id) VALUES ('table', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
     )
-    .bind(row.id, c, o, sel.id, sel.label, market.title, stake, now())
+    .bind(row.id, c, o, sel.id, sel.label, market.title, stake, now(), channelId)
     .first<ChallengeRow>();
   return { challenge: challengeView(created!), balance, table };
 }
 
-/** The opponent accepts (their stake is taken) or declines (the challenger is refunded). */
-export async function respondToChallenge(id: number, username: string, accept: boolean): Promise<ChallengeView> {
+/**
+ * The opponent accepts (their stake is taken) or declines (the challenger is
+ * refunded). `currentSeason` is the season in progress, for futures challenges.
+ */
+export async function respondToChallenge(id: number, username: string, accept: boolean, currentSeason: string): Promise<ChallengeView> {
   await expireStaleTables();
   const row = await db().prepare("SELECT * FROM challenges WHERE id = ?").bind(id).first<ChallengeRow>();
   if (!row) throw new BetError(`No challenge #${id}`, 404);
-  if (row.opponent !== username.toLowerCase()) throw new BetError("That challenge isn't for you", 403);
-  if (row.status !== "pending") throw new BetError(`That challenge is already ${row.status}`);
+  if (row.opponent.toLowerCase() !== username.toLowerCase()) throw new BetError("That challenge isn't for you", 403);
+  if (row.status !== "pending") throw new BetError(`That challenge is already ${row.status === "void" ? "called off" : row.status}`);
 
-  const table = await db().prepare("SELECT * FROM bet_tables WHERE id = ?").bind(row.table_id).first<TableRow>();
-  const closed = !table || table.status !== "open" || table.locks_at <= now();
-  if (accept && closed) throw new BetError("Betting on that game is closed");
+  if (accept && row.kind === "table") {
+    const table = await db().prepare("SELECT * FROM bet_tables WHERE id = ?").bind(row.table_id).first<TableRow>();
+    if (!table || table.status !== "open" || table.locks_at <= now()) throw new BetError("Betting on that game is closed");
+  }
+  if (accept && row.kind === "future" && row.season !== currentSeason) throw new BetError("That season is over");
 
   if (accept) {
     await debit(row.opponent, row.stake);
-    const res = await db().prepare("UPDATE challenges SET status = 'accepted' WHERE id = ? AND status = 'pending'").bind(id).run();
+    const res = await db()
+      .prepare("UPDATE challenges SET status = 'accepted', accepted_at = ? WHERE id = ? AND status = 'pending'")
+      .bind(now(), id)
+      .run();
     if (!res.meta.changes) {
       await credit(row.opponent, row.stake).run();
       throw new BetError("That challenge was already answered");
@@ -690,6 +748,18 @@ export async function betsFor(username: string, limit = 10): Promise<BetView[]> 
     .bind(username, limit)
     .all<BetRow>();
   return results.map(betView);
+}
+
+/** Duels and futures challenges that are waiting on something, for one bettor or everyone. */
+export async function openChallenges(username?: string): Promise<ChallengeView[]> {
+  const { results } = await db()
+    .prepare(
+      `SELECT * FROM challenges WHERE kind != 'table' AND status IN ('pending', 'accepted')
+         ${username ? "AND (challenger = ?1 OR opponent = ?1)" : ""} ORDER BY id DESC LIMIT 50`,
+    )
+    .bind(...(username ? [username.toLowerCase()] : []))
+    .all<ChallengeRow>();
+  return results.map(challengeView);
 }
 
 export async function challengesFor(username: string, limit = 10): Promise<ChallengeView[]> {
