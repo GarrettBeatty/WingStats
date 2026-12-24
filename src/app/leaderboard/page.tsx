@@ -1,25 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { LeaderboardTable } from "@/components/game/leaderboard-table";
-import type { ScoreBreakdown } from "@/types/wingspan";
+import { LeaderboardTable, type LeaderboardEntry, type SortKey } from "@/components/game/leaderboard-table";
 
 interface PlayerStats {
-  playerName: string;
-  gamesPlayed: number;
-  totalWins: number;
-  winRate: number;
-  averageScore: number;
-  highScore: number;
-  lowScore: number;
-  categoryAverages: ScoreBreakdown;
-}
-
-interface LeaderboardEntry {
-  rank: number;
   playerName: string;
   discordUsername?: string;
   aliases?: string[];
@@ -28,44 +15,53 @@ interface LeaderboardEntry {
   averageScore: number;
 }
 
+interface RatingRow {
+  name: string;
+  rating: number;
+  provisional: boolean;
+  form: ("W" | "L")[];
+  currentStreak: { kind: "W" | "L"; length: number } | null;
+}
+
+const SORTS: { key: SortKey; label: string; describe: string }[] = [
+  { key: "rating", label: "Rating", describe: "Ranked by Elo rating: beating stronger players counts for more. Players with under 10 games are provisional and listed last." },
+  { key: "averageScore", label: "Avg score", describe: "Ranked by average score" },
+  { key: "winRate", label: "Win rate", describe: "Ranked by win rate" },
+];
+
 export default function LeaderboardPage() {
-  const [entries, setEntries] = useState<LeaderboardEntry[]>([]);
+  const [players, setPlayers] = useState<Omit<LeaderboardEntry, "rank">[]>([]);
+  const [sort, setSort] = useState<SortKey>("rating");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     async function fetchLeaderboard() {
       try {
-        const response = await fetch("/api/players");
-        if (!response.ok) throw new Error("Failed to fetch leaderboard");
-        const data = (await response.json()) as {
-          players: (PlayerStats & { discordUsername?: string; aliases?: string[] })[];
-        };
+        const [playersRes, ratingsRes] = await Promise.all([fetch("/api/players"), fetch("/api/ratings")]);
+        if (!playersRes.ok) throw new Error("Failed to fetch leaderboard");
+        const data = (await playersRes.json()) as { players: PlayerStats[] };
+        // Ratings are a bonus: the table still works on stats alone.
+        const ratings = ratingsRes.ok ? ((await ratingsRes.json()) as { players: RatingRow[] }).players : [];
+        const byName = new Map(ratings.map((r) => [r.name.toLowerCase(), r]));
 
-        // Transform PlayerStats to LeaderboardEntry with rank (handling ties)
-        let prevScore: number | null = null;
-        let rank = 0;
-        const leaderboard: LeaderboardEntry[] = data.players.map(
-          (player: PlayerStats & { discordUsername?: string; aliases?: string[] }, index: number) => {
-            // Calculate rank with tie handling (competition ranking: 1, 1, 3)
-            if (player.averageScore !== prevScore) {
-              rank = index + 1;
-            }
-            prevScore = player.averageScore;
-
+        setPlayers(
+          data.players.map((p) => {
+            const r = byName.get((p.discordUsername || p.playerName).toLowerCase());
             return {
-              rank,
-              playerName: player.playerName,
-              discordUsername: player.discordUsername,
-              aliases: player.aliases,
-              gamesPlayed: player.gamesPlayed,
-              winRate: player.winRate,
-              averageScore: player.averageScore,
+              playerName: p.playerName,
+              discordUsername: p.discordUsername,
+              aliases: p.aliases,
+              gamesPlayed: p.gamesPlayed,
+              winRate: p.winRate,
+              averageScore: p.averageScore,
+              rating: r?.rating ?? null,
+              provisional: r?.provisional ?? true,
+              form: r?.form ?? [],
+              currentStreak: r?.currentStreak ?? null,
             };
-          }
+          }),
         );
-
-        setEntries(leaderboard);
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to load leaderboard");
       } finally {
@@ -74,6 +70,24 @@ export default function LeaderboardPage() {
     }
     fetchLeaderboard();
   }, []);
+
+  const entries = useMemo<LeaderboardEntry[]>(() => {
+    const value = (p: Omit<LeaderboardEntry, "rank">) =>
+      sort === "rating" ? (p.rating ?? 0) : sort === "averageScore" ? p.averageScore : p.winRate;
+    const sorted = [...players].sort((x, y) => {
+      if (sort === "rating" && x.provisional !== y.provisional) return Number(x.provisional) - Number(y.provisional);
+      return value(y) - value(x);
+    });
+    // Competition ranking (1, 1, 3); provisional players aren't ranked on the rating board.
+    let rank = 0;
+    let prev: number | null = null;
+    return sorted.map((p, i) => {
+      if (sort === "rating" && p.provisional) return { ...p, rank: null };
+      if (value(p) !== prev) rank = i + 1;
+      prev = value(p);
+      return { ...p, rank };
+    });
+  }, [players, sort]);
 
   if (loading) {
     return (
@@ -103,7 +117,7 @@ export default function LeaderboardPage() {
         <h1 className="text-3xl font-bold tracking-tight">Leaderboard</h1>
         <p className="text-muted-foreground">
           {entries.length > 0
-            ? "Global rankings based on average score"
+            ? SORTS.find((s) => s.key === sort)?.describe
             : "No players yet. Upload a game to get started!"}
         </p>
       </div>
@@ -119,11 +133,24 @@ export default function LeaderboardPage() {
         </Card>
       ) : (
         <Card>
-          <CardHeader>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <CardTitle>Top Players</CardTitle>
+            <div className="inline-flex rounded-md border p-0.5 text-sm" role="group" aria-label="Rank by">
+              {SORTS.map((s) => (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => setSort(s.key)}
+                  aria-pressed={sort === s.key}
+                  className={`rounded px-2.5 py-1 transition-colors ${sort === s.key ? "bg-primary text-primary-foreground" : "hover:bg-muted"}`}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
           </CardHeader>
           <CardContent>
-            <LeaderboardTable entries={entries} />
+            <LeaderboardTable entries={entries} sort={sort} />
           </CardContent>
         </Card>
       )}

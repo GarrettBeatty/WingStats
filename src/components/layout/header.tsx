@@ -9,6 +9,7 @@ const navigation = [
   { name: "Games", href: "/games" },
   { name: "Players", href: "/players" },
   { name: "Leaderboard", href: "/leaderboard" },
+  { name: "Head-to-Head", href: "/h2h" },
   { name: "Wrapped", href: "/wrapped" },
 ];
 

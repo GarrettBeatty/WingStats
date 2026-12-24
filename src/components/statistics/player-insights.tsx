@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -16,6 +17,9 @@ interface PlayerInsightsProps {
   allGames: Game[];
   playerNames: Set<string>;
   averageScore: number;
+  /** Show only Frequent Opponents (the trophy case covers streaks, form and bests), linking each to head-to-head. */
+  opponentsOnly?: boolean;
+  playerName?: string;
 }
 
 interface WinStreak {
@@ -187,6 +191,8 @@ export function PlayerInsights({
   allGames,
   playerNames,
   averageScore,
+  opponentsOnly = false,
+  playerName,
 }: PlayerInsightsProps) {
   const winStreak = calculateWinStreak(allGames, playerNames);
   const recentForm = calculateRecentForm(allGames, playerNames, averageScore);
@@ -195,6 +201,8 @@ export function PlayerInsights({
 
   return (
     <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+      {!opponentsOnly && (
+      <>
       {/* Win Streak Card */}
       <Card>
         <CardHeader className="pb-2">
@@ -287,6 +295,9 @@ export function PlayerInsights({
         </Card>
       )}
 
+      </>
+      )}
+
       {/* Most Played Opponents */}
       {mostPlayed.length > 0 && (
         <Card className="md:col-span-2 lg:col-span-3">
@@ -304,7 +315,16 @@ export function PlayerInsights({
                   className="flex justify-between items-center p-3 rounded-lg bg-muted/50"
                 >
                   <div>
-                    <p className="font-medium">{opponent.name}</p>
+                    {playerName ? (
+                      <Link
+                        href={`/h2h?a=${encodeURIComponent(playerName)}&b=${encodeURIComponent(opponent.name)}`}
+                        className="font-medium hover:underline"
+                      >
+                        {opponent.name}
+                      </Link>
+                    ) : (
+                      <p className="font-medium">{opponent.name}</p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       {opponent.games} games together
                     </p>

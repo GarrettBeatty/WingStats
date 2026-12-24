@@ -11,6 +11,7 @@ export default function GamesPage() {
   const [games, setGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [toFix, setToFix] = useState(0);
 
   useEffect(() => {
     async function fetchGames() {
@@ -26,6 +27,10 @@ export default function GamesPage() {
       }
     }
     fetchGames();
+    fetch("/api/games/unscored")
+      .then((r) => (r.ok ? (r.json() as Promise<{ games: unknown[] }>) : { games: [] }))
+      .then((d) => setToFix(d.games.length))
+      .catch(() => setToFix(0));
   }, []);
 
   return (
@@ -41,6 +46,19 @@ export default function GamesPage() {
           <Button>Add New Game</Button>
         </Link>
       </div>
+
+      {toFix > 0 && (
+        <Link
+          href="/games/fix"
+          className="flex items-center justify-between rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-100"
+        >
+          <span>
+            <span className="font-semibold">{toFix} {toFix === 1 ? "game is" : "games are"} missing scores</span> and
+            left out of stats until they&apos;re filled in.
+          </span>
+          <span className="font-medium">Fix them →</span>
+        </Link>
+      )}
 
       <Card>
         <CardHeader>

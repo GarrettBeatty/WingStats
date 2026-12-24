@@ -7,7 +7,10 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { StatCard } from "@/components/statistics/stat-card";
-import { CategoryRadarChart } from "@/components/statistics/category-chart";
+import { PlaystyleRadar } from "@/components/statistics/playstyle-radar";
+import { RatingChart, type RatingSummary } from "@/components/statistics/rating-chart";
+import { ScoreHistogram } from "@/components/statistics/score-histogram";
+import { TrophyCase, type PlayerRecordsData } from "@/components/statistics/trophy-case";
 import { ScoreTrendChart } from "@/components/statistics/score-trend-chart";
 import { RollingAverageChart } from "@/components/statistics/rolling-average-chart";
 import { CategoryBreakdown } from "@/components/statistics/category-breakdown";
@@ -39,6 +42,8 @@ interface PlayerData {
   recentGames: Game[];
   allGames: Game[];
   identity?: PlayerIdentity;
+  rating?: RatingSummary | null;
+  records?: PlayerRecordsData;
 }
 
 export default function PlayerPage() {
@@ -100,7 +105,7 @@ export default function PlayerPage() {
     );
   }
 
-  const { stats, recentGames, allGames, identity } = data;
+  const { stats, recentGames, allGames, identity, rating, records } = data;
 
   // Get all names to search for (aliases if registered, otherwise just the player name)
   const playerNames = identity?.wingspanNames.length
@@ -177,6 +182,16 @@ export default function PlayerPage() {
             <Badge variant="secondary">
               {Math.round(stats.winRate * 100)}% win rate
             </Badge>
+            {rating && (
+              <Badge variant="outline">
+                {rating.rating} rating{rating.provisional ? " (provisional)" : ""}
+              </Badge>
+            )}
+            <Link href={`/h2h?a=${encodeURIComponent(displayName)}`}>
+              <Badge variant="outline" className="cursor-pointer hover:bg-muted">
+                Head-to-head →
+              </Badge>
+            </Link>
           </div>
         </div>
       </div>
@@ -199,16 +214,27 @@ export default function PlayerPage() {
         />
         <StatCard
           title="Consistency"
-          value={`±${Math.round(stdDev * 10) / 10}`}
+          value={`±${records?.spread.stdDev ?? Math.round(stdDev * 10) / 10}`}
           description="Standard deviation"
         />
       </div>
+
+      <div className="grid gap-6 lg:grid-cols-2">
+        {rating && <RatingChart rating={rating} />}
+        {records && records.histogram.length > 0 && (
+          <ScoreHistogram bins={records.histogram} spread={records.spread} />
+        )}
+      </div>
+
+      {records && <TrophyCase records={records} />}
 
       {/* Player Insights */}
       <PlayerInsights
         allGames={allGames}
         playerNames={playerNames}
         averageScore={stats.averageScore}
+        opponentsOnly={!!records}
+        playerName={displayName}
       />
 
       {/* Charts Row 1: Score History & Rolling Average */}
@@ -231,7 +257,7 @@ export default function PlayerPage() {
 
       {/* Charts Row 2: Scoring Profile & Category Breakdown */}
       <div className="grid gap-6 lg:grid-cols-2">
-        <CategoryRadarChart data={stats.categoryAverages} title="Scoring Profile" />
+        <PlaystyleRadar name={displayName} averages={stats.categoryAverages} />
         <CategoryBreakdown
           data={stats.categoryAverages}
           title="Average Points by Category"

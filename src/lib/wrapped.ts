@@ -5,14 +5,9 @@
 import type { Game, ScoreBreakdown } from "@/types/wingspan";
 import type { PlayerDirectory } from "@/lib/players";
 
-export const CATEGORIES: (keyof ScoreBreakdown)[] = [
-  "birds", "bonus", "endOfRound", "eggs", "cachedFood", "tuckedCards", "nectar", "duetTokens",
-];
+import { CATEGORIES, CATEGORY_LABELS, identityOf, isScored } from "@/lib/analytics";
 
-export const CATEGORY_LABELS: Record<keyof ScoreBreakdown, string> = {
-  birds: "Birds", bonus: "Bonus cards", endOfRound: "Round goals", eggs: "Eggs",
-  cachedFood: "Cached food", tuckedCards: "Tucked cards", nectar: "Nectar", duetTokens: "Duet tokens",
-};
+export { CATEGORIES, CATEGORY_LABELS, identityOf };
 
 // The playstyle each category's over-performance suggests.
 const ARCHETYPES: Record<keyof ScoreBreakdown, { title: string; blurb: string }> = {
@@ -82,11 +77,6 @@ interface Entry {
   others: { id: string; name: string; score: number; isWinner: boolean }[];
 }
 
-export function identityOf(name: string, dir: PlayerDirectory): { id: string; label: string } {
-  const identity = dir.resolvePlayerIdentity(name);
-  return { id: identity.discordUsername?.toLowerCase() ?? name.toLowerCase(), label: identity.discordUsername ?? name };
-}
-
 /**
  * The year's games, without player rows that were never scored (total 0 with
  * no breakdown: a failed parse waiting for manual entry).
@@ -94,7 +84,7 @@ export function identityOf(name: string, dir: PlayerDirectory): { id: string; la
 export function gamesInYear(games: Game[], year: number): Game[] {
   return games
     .filter((g) => new Date(g.playedAt).getUTCFullYear() === year)
-    .map((g) => ({ ...g, players: g.players.filter((p) => p.totalScore > 0) }))
+    .map((g) => ({ ...g, players: g.players.filter(isScored) }))
     .filter((g) => g.players.length > 0);
 }
 

@@ -268,7 +268,8 @@ const AGGREGATE_SQL = `SELECT
    SUM(tucked_cards) AS sum_tucked_cards,
    SUM(nectar) AS sum_nectar,
    SUM(duet_tokens) AS sum_duet_tokens
- FROM player_scores`;
+ FROM player_scores
+ WHERE total_score > 0`; // total 0 = unread score awaiting manual entry (see /games/fix)
 
 /** Combine per-name aggregates into one player's stats. */
 function combine(rows: NameAggregate[], base: Pick<PlayerStats, "playerName" | "discordUsername" | "aliases">): PlayerStats | null {
@@ -300,7 +301,7 @@ function combine(rows: NameAggregate[], base: Pick<PlayerStats, "playerName" | "
 async function aggregatesFor(names: string[]): Promise<NameAggregate[]> {
   if (names.length === 0) return [];
   const { results } = await db().prepare(
-    `${AGGREGATE_SQL} WHERE player_name COLLATE NOCASE IN (${placeholders(names.length)}) GROUP BY player_name`
+    `${AGGREGATE_SQL} AND player_name COLLATE NOCASE IN (${placeholders(names.length)}) GROUP BY player_name`
   ).bind(...names).all<NameAggregate>();
   return results;
 }

@@ -321,6 +321,19 @@ async def on_message(message: discord.Message):
             if mapped_winners:
                 response_lines.append(f"\n:trophy: Winner: **{', '.join(mapped_winners)}**")
 
+            # Elo changes from this game, biggest gain first
+            rating_changes = sorted(
+                game_response.get("ratingChanges") or [],
+                key=lambda c: c.get("delta", 0),
+                reverse=True,
+            )
+            if rating_changes:
+                parts = [
+                    f"{c['name']} {c['rating']} ({c['delta']:+d})"
+                    for c in rating_changes
+                ]
+                response_lines.append(f":chart_with_upwards_trend: Rating: {' · '.join(parts)}")
+
             game_url = f"{SITE_BASE_URL}/games/{game_id}"
             response_lines.append(f"\n:link: {game_url}")
 

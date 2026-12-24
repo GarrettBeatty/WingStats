@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createGame, getRecentGames, type CreateGameInput } from "@/lib/db";
+import { createGame, getAllGames, getRecentGames, type CreateGameInput } from "@/lib/db";
+import { loadPlayerDirectory } from "@/lib/players";
+import { computeRatings } from "@/lib/ratings";
 
 // GET /api/games - List recent games
 export async function GET(request: NextRequest) {
@@ -49,7 +51,21 @@ export async function POST(request: NextRequest) {
       imageUrl: body.imageUrl,
     });
 
-    return NextResponse.json({ game }, { status: 201 });
+    // Rating changes from this game, for the Discord bot's reply. Best effort:
+    // the game is already saved, so a failure here shouldn't fail the request.
+    let ratingChanges: { name: string; delta: number; rating: number }[] = [];
+    try {
+      const [games, dir] = await Promise.all([getAllGames(), loadPlayerDirectory()]);
+      ratingChanges = (computeRatings(games, dir).changesByGame.get(game.id) ?? []).map((c) => ({
+        name: c.name,
+        delta: c.delta,
+        rating: c.after,
+      }));
+    } catch (err) {
+      console.error("Error computing rating changes:", err);
+    }
+
+    return NextResponse.json({ game, ratingChanges }, { status: 201 });
   } catch (error) {
     console.error("Error creating game:", error);
     return NextResponse.json(

@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { RivalryNetworkGraph } from "@/components/statistics/rivalry-network-graph";
+import { DashboardInsights } from "@/components/statistics/dashboard-insights";
 import {
   ChartConfig,
   ChartContainer,
@@ -365,6 +366,8 @@ export default function DashboardPage() {
           </div>
 
           <RivalryNetworkGraph rivalryNetwork={stats.rivalryNetwork} />
+
+          <DashboardInsights />
         </>
       )}
     </div>

@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -19,15 +19,17 @@ import type { Game } from "@/types/wingspan";
 import { GameForm, type GameFormValues } from "@/components/game/game-form";
 import { DeleteGameDialog } from "@/components/game/delete-game-dialog";
 
-export default function GamePage() {
+function GameDetail() {
   const params = useParams();
   const router = useRouter();
   const id = params.id as string;
+  // ?edit=1 (from the fix-it queue) opens the game straight into the edit form.
+  const startEditing = useSearchParams().get("edit") === "1";
 
   const [game, setGame] = useState<Game | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isEditing, setIsEditing] = useState(false);
+  const [isEditing, setIsEditing] = useState(startEditing);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isUpdating, setIsUpdating] = useState(false);
@@ -371,5 +373,14 @@ export default function GamePage() {
         isDeleting={isDeleting}
       />
     </div>
+  );
+}
+
+// useSearchParams needs a Suspense boundary when the page is rendered on the server.
+export default function GamePage() {
+  return (
+    <Suspense fallback={<p className="text-muted-foreground">Loading game...</p>}>
+      <GameDetail />
+    </Suspense>
   );
 }

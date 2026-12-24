@@ -19,6 +19,7 @@ export async function GET() {
 
     for (const game of games) {
       for (const player of game.players) {
+        if (player.totalScore <= 0) continue; // unread score awaiting manual entry
         totalScore += player.totalScore;
         gameCount++;
         if (player.totalScore > highestScore) {
@@ -43,6 +44,7 @@ export async function GET() {
 
     for (const game of games) {
       for (const player of game.players) {
+        if (player.totalScore <= 0) continue; // unread score awaiting manual entry
         categoryTotals.birds += player.scores.birds;
         categoryTotals.bonus += player.scores.bonus;
         categoryTotals.endOfRound += player.scores.endOfRound;
