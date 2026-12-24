@@ -23,6 +23,7 @@ export default defineConfig({
     compatibilityDate: "2026-12-24",
     compatibilityFlags: ["nodejs_compat"],
     observability: { enabled: true },
+    domains: ["wingstats.beatty.codes"],
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
