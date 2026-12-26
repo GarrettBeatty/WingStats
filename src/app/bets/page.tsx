@@ -79,6 +79,7 @@ interface TableSummary {
   board: { players: { name: string }[] };
   bets: { stake: number; status: string }[];
   challenges: { stake: number; status: string }[];
+  pots: { lobbyId: number; total: number }[];
 }
 
 interface OpenChallenge {
@@ -143,8 +144,7 @@ export default function BetsPage() {
         <h1 className="text-3xl font-bold tracking-tight">Seeds</h1>
         <p className="text-muted-foreground">
           Play-money betting on the <Link href="/odds" className="underline">sportsbook board</Link>. Start a game with{" "}
-          <code>/startgame</code> in Discord, bet with <code>/bet</code> or the buttons, and <code>/challenge</code> a friend
-          (leave the pick empty to duel on your next game together).
+          <code>/play</code> in Discord, with a stake if you want the top scorer to take a pot, and bet with <code>/bet</code> or the buttons.
           Bets settle when the scoresheet is uploaded.
         </p>
       </div>
@@ -206,7 +206,7 @@ export default function BetsPage() {
             </Table>
           )}
           <p className="mt-3 text-xs text-muted-foreground">
-            All-time is profit on every settled bet, future and challenge, across seasons. Broke? <code>/bailout</code> gets you back
+            All-time is profit on every settled bet, future and pot, across seasons. Broke? <code>/bailout</code> gets you back
             to 100 once a day.
           </p>
         </CardContent>
@@ -293,6 +293,7 @@ export default function BetsPage() {
               data.tables.map((t) => {
                 const staked = t.bets.reduce((s, b) => s + b.stake, 0);
                 const duels = t.challenges.filter((c) => c.status === "accepted" || c.status === "settled").length;
+                const pot = t.pots.reduce((s, p) => s + p.total, 0);
                 const state = t.status === "settled" ? "settled" : t.status === "void" ? "void" : t.locked ? "locked" : "taking bets";
                 return (
                   <Link key={t.id} href={`/odds?table=${t.id}`} className="flex items-center justify-between gap-3 py-2 text-sm hover:bg-muted/50">
@@ -301,7 +302,8 @@ export default function BetsPage() {
                     </span>
                     <span className="shrink-0 text-muted-foreground">
                       {t.bets.length} {t.bets.length === 1 ? "bet" : "bets"}
-                      {duels > 0 && ` · ${duels} ⚔️`} · {staked} seeds · {state}
+                      {duels > 0 && ` · ${duels} ⚔️`} · {staked} seeds
+                      {pot > 0 && ` · ${pot} pot`} · {state}
                     </span>
                   </Link>
                 );

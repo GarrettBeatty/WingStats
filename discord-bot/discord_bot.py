@@ -126,7 +126,7 @@ class WingStatsBot(discord.Client):
         """Called when bot is ready, syncs slash commands."""
         await start_health_server()
         await self.refresh_player_mappings(force=True)
-        self.add_dynamic_items(QuickBetButton, ChallengeButton)
+        self.add_dynamic_items(QuickBetButton, LobbyButton, ChallengeButton)
         self.loop.create_task(announcements_loop())
         guild = discord.Object(id=GUILD_ID)
         self.tree.copy_global_to(guild=guild)
@@ -360,7 +360,7 @@ async def on_message(message: discord.Message):
 
             await processing_msg.edit(content="\n".join(response_lines))
             if settled and settled.get("tableId"):
-                if settled.get("bets") or settled.get("challenges"):
+                if settled.get("bets") or settled.get("pots") or settled.get("challenges"):
                     await message.channel.send(format_settlement(settled)[:2000])
                 # Posted here, so the announcements loop doesn't post it again
                 await bot_api("POST", "/tables/settled", {"id": settled["tableId"]})
@@ -715,9 +715,20 @@ def format_challenge_result(c: dict) -> str:
     return f":crystal_ball: **{c['winner']}** beat {loser} on {c['marketTitle']}: {c['label']} for {pot} seeds"
 
 
+def format_pot(pot: dict) -> str:
+    """One line for a settled /play pot."""
+    winners = pot["winners"]
+    if len(winners) == 1:
+        others = [p for p in pot["players"] if p != winners[0]["username"]]
+        return f":crossed_swords: **{winners[0]['username']}** takes the {pot['total']}-seed pot from {', '.join(others)}"
+    shares = ", ".join(f"**{w['username']}** {w['payout']}" for w in winners)
+    return f":handshake: Tie at the top! The {pot['total']}-seed pot is split: {shares}"
+
+
 def format_settlement(s: dict, names: Optional[str] = None) -> str:
-    """The results post: every bet and challenge, then the highlights."""
+    """The results post: pots, bets and challenges, then the highlights."""
     lines = [f"**Table #{s['tableId']} results**" + (f" ({names})" if names else "")]
+    lines.extend(format_pot(pot) for pot in s.get("pots", []))
     bets = s.get("bets", [])
     for b in bets[:15]:
         picks = " + ".join(b["legs"])
@@ -811,7 +822,7 @@ class StakeModal(discord.ui.Modal):
 
 
 class QuickBetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"qb:(?P<table>\d+):(?P<sel>.+)"):
-    """A 'to win' button on the /startgame post. Survives bot restarts."""
+    """A 'to win' button on a started game's post. Survives bot restarts."""
 
     def __init__(self, table_id: int, selection_id: str, label: str = "Bet"):
         super().__init__(discord.ui.Button(
@@ -830,7 +841,7 @@ class QuickBetButton(discord.ui.DynamicItem[discord.ui.Button], template=r"qb:(?
 
 
 class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ch:(?P<id>\d+):(?P<action>accept|decline)"):
-    """Accept or decline on a /challenge post. Only the opponent can use them."""
+    """Accept or decline on an old /challenge post (/play replaced the command)."""
 
     def __init__(self, challenge_id: int, action: str):
         accept = action == "accept"
@@ -865,46 +876,97 @@ class ChallengeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"ch:(
         await interaction.followup.send(verdict)
 
 
-@bot.tree.command(name="startgame", description="Starting a game? Open betting so everyone can get their bets in")
-@app_commands.describe(
-    player1="First player",
-    player2="Second player",
-    player3="Third player (optional)",
-    player4="Fourth player (optional)",
-    player5="Fifth player (optional)",
-    others="Or type names, comma-separated",
-    minutes="Minutes until bets lock (default 10)",
-)
-async def startgame_command(
-    interaction: discord.Interaction,
-    player1: Optional[discord.User] = None,
-    player2: Optional[discord.User] = None,
-    player3: Optional[discord.User] = None,
-    player4: Optional[discord.User] = None,
-    player5: Optional[discord.User] = None,
-    others: Optional[str] = None,
-    minutes: Optional[app_commands.Range[int, 1, 120]] = None,
-):
-    await interaction.response.defer()
-    names = [u.name.lower() for u in (player1, player2, player3, player4, player5) if u]
-    if others:
-        names += [n.strip().lstrip("@") for n in others.split(",") if n.strip()]
-    names = list(dict.fromkeys(names))
+def unix_time(iso: str) -> int:
+    return int(datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp())
 
-    status, data = await bot_api("POST", "/tables", {
-        "createdBy": interaction.user.name,
-        "players": names,
-        "lockMinutes": minutes or 10,
-        "channelId": str(interaction.channel_id) if interaction.channel_id else None,
-    })
-    if status not in (200, 201):
-        await interaction.followup.send(data.get("error", "Couldn't open the table."))
-        return
-    _tables_cache["at"] = 0  # new table: refresh autocomplete
 
-    table = data["table"]
+def lobby_embed(lobby: dict) -> discord.Embed:
+    """The /play post: who's in, who's out, and what happens next."""
+    players = lobby["players"]
+    stake = lobby["stake"]
+    icons = {"joined": ":white_check_mark:", "invited": ":hourglass:", "declined": ":x:"}
+    lines = [
+        f"{icons[p['state']]} **{p['name']}**" + (" (not in the pot)" if p["guest"] and stake else "")
+        for p in players
+    ]
+    joined = [p for p in players if p["state"] == "joined"]
+    pot = stake * sum(not p["guest"] for p in joined)
+
+    status = lobby["status"]
+    if status == "open":
+        title = f":crossed_swords: {lobby['host']} wants to play for {stake} seeds each!" if stake else f":game_die: {lobby['host']} wants to play!"
+        color = discord.Color.red() if stake else discord.Color.green()
+        parts = ["\n".join(lines)]
+        if stake:
+            parts.append(f"Joining puts in {stake} seeds, and the top scorer takes the pot (**{pot}** so far).")
+        who = "Only the people invited can join." if lobby["inviteOnly"] else "Anyone can join."
+        parts.append(f"{who} Once at least two are in, anyone who's in can start the game. Closes <t:{unix_time(lobby['expiresAt'])}:R>.")
+        unregistered = [p["name"] for p in joined if not p["registered"]]
+        if unregistered:
+            parts.append(
+                f":warning: {', '.join(unregistered)}: `/register` your Wingspan name before starting, "
+                "or the scoresheet won't match and bets will be refunded."
+            )
+    else:
+        refund = " Stakes were refunded." if stake else ""
+        color = discord.Color.greyple()
+        if status == "cancelled":
+            title, note = ":no_entry_sign: Game called off", f"{lobby['host']} called it off.{refund}"
+        elif status in ("expired", "void"):
+            title, note = ":hourglass: Lobby closed", f"Nobody started the game in time.{refund}"
+        else:
+            title, color = ":game_die: Game on!", discord.Color.green()
+            note = f"**{pot}** seeds in the pot. Top scorer takes it." if stake else "Bets are open below."
+            lines = [line for line, p in zip(lines, players) if p["state"] == "joined"]
+        parts = ["\n".join(lines), note]
+    return discord.Embed(title=title, description="\n\n".join(parts), color=color)
+
+
+def lobby_view(lobby: dict) -> Optional[discord.ui.View]:
+    if lobby["status"] != "open":
+        return None
+    view = discord.ui.View(timeout=None)
+    for action in ("join", "leave", "start"):
+        view.add_item(LobbyButton(lobby["id"], action, lobby["stake"]))
+    return view
+
+
+class LobbyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lb:(?P<id>\d+):(?P<action>join|leave|start)"):
+    """Join, decline or start on a /play post. Survives bot restarts."""
+
+    def __init__(self, lobby_id: int, action: str, stake: int = 0):
+        label, style = {
+            "join": (f"Join ({stake} seeds)" if stake else "Join", discord.ButtonStyle.success),
+            "leave": ("Decline", discord.ButtonStyle.secondary),
+            "start": ("Start game", discord.ButtonStyle.primary),
+        }[action]
+        super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"lb:{lobby_id}:{action}"))
+        self.lobby_id = lobby_id
+        self.action = action
+
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
+        return cls(int(match["id"]), match["action"])
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        status, data = await bot_api("POST", f"/lobbies/{self.lobby_id}", {
+            "username": interaction.user.name,
+            "action": self.action,
+        })
+        if status != 200:
+            await interaction.followup.send(data.get("error", "That didn't work. Try again."), ephemeral=True)
+            return
+        lobby = data["lobby"]
+        await interaction.edit_original_response(content=None, embed=lobby_embed(lobby), view=lobby_view(lobby))
+        if self.action == "start":
+            _tables_cache["at"] = 0  # new table: refresh autocomplete
+            await send_table(interaction, data["table"], data.get("existing", False))
+
+
+async def send_table(interaction: discord.Interaction, table: dict, existing: bool):
+    """Post a started game's odds, with a quick-bet button per player."""
     board = table["board"]
-    locks = int(datetime.fromisoformat(table["locksAt"].replace("Z", "+00:00")).timestamp())
     winner = next(m for m in board["markets"] if m["id"] == "winner")
     lines = [f"**{s['label']}** {american_odds(s['probability'])}" for s in winner["selections"]]
 
@@ -922,43 +984,112 @@ async def startgame_command(
         m, s = pick
         extras.append(f"\n:lock: **Lock of the night:** {m['title']}: **{s['label']}** {american_odds(s['probability'])}")
 
+    if table["locked"]:
+        betting = "Betting on this table has already closed."
+    else:
+        betting = f"Bets lock <t:{unix_time(table['locksAt'])}:R>. Tap a name to bet on them to win, or use `/bet` for everything else."
     embed = discord.Embed(
         title=f":game_die: Game starting! Table #{table['id']}: {table_names(table)}",
         url=table_url(table["id"]),
         description=(
-            ("This lineup already had a table open, so bet on this one.\n\n" if data.get("existing") else "")
+            ("This lineup already had a table open, so it carries on here.\n\n" if existing else "")
             + "**To win**\n" + "\n".join(lines)
             + "\n\n" + "\n".join(extras)
-            + f"\n\nBets lock <t:{locks}:R>. Tap a name to bet on them to win, use `/bet` for everything else"
-            + ", or `/challenge` someone head to head."
+            + f"\n\n{betting}"
         ),
         color=discord.Color.green(),
     )
     embed.set_footer(text="Play money only. Players can only bet on themselves. Lines move as bets come in.")
+    if table["locked"]:
+        await interaction.followup.send(embed=embed)
+        return
     view = discord.ui.View(timeout=None)
     for s in winner["selections"]:
         view.add_item(QuickBetButton(table["id"], s["id"], f"{s['label']} {american_odds(s['probability'])}"))
-    # Ping the players who were tagged so they see it
-    mentions = " ".join(u.mention for u in (player1, player2, player3, player4, player5) if u)
-    await interaction.followup.send(content=mentions or None, embed=embed, view=view)
+    await interaction.followup.send(embed=embed, view=view)
+
+
+@bot.tree.command(name="play", description="Get a game going. Tag people to invite them, or nobody to let anyone join")
+@app_commands.describe(
+    player1="Someone to invite (leave everyone empty for an open invite)",
+    player2="Someone to invite (optional)",
+    player3="Someone to invite (optional)",
+    player4="Someone to invite (optional)",
+    stake="Optional: seeds each player puts in. The top scorer takes the pot",
+    others="Players who aren't on Discord, comma-separated. They're in automatically",
+    minutes="Minutes betting stays open once the game starts (default 10)",
+)
+async def play_command(
+    interaction: discord.Interaction,
+    player1: Optional[discord.User] = None,
+    player2: Optional[discord.User] = None,
+    player3: Optional[discord.User] = None,
+    player4: Optional[discord.User] = None,
+    stake: Optional[app_commands.Range[int, 1, 1_000_000]] = None,
+    others: Optional[str] = None,
+    minutes: Optional[app_commands.Range[int, 1, 120]] = None,
+):
+    invited = [u for u in dict.fromkeys((player1, player2, player3, player4)) if u and u != interaction.user]
+    if any(u.bot for u in invited):
+        await interaction.response.send_message("Bots don't play Wingspan.", ephemeral=True)
+        return
+    await interaction.response.defer()
+    status, data = await bot_api("POST", "/lobbies", {
+        "host": interaction.user.name,
+        "invited": [u.name for u in invited],
+        "guests": others.split(",") if others else [],
+        "stake": stake or 0,
+        "lockMinutes": minutes,
+        "channelId": str(interaction.channel_id) if interaction.channel_id else None,
+    })
+    if status != 201:
+        await interaction.followup.send(data.get("error", "Couldn't set up the game."))
+        return
+    lobby = data["lobby"]
+    # Ping the people who were invited so they see it
+    message = await interaction.followup.send(
+        content=" ".join(u.mention for u in invited) or None,
+        embed=lobby_embed(lobby),
+        view=lobby_view(lobby),
+        wait=True,
+    )
+    # So the post can be closed if nobody starts the game
+    await bot_api("PATCH", f"/lobbies/{lobby['id']}", {"messageId": str(message.id)})
+
+
+async def close_expired_lobbies():
+    """Take the buttons off lobbies nobody started in time."""
+    status, data = await bot_api("GET", "/lobbies/closed")
+    for lobby in data.get("lobbies", []) if status == 200 else []:
+        channel = await channel_by_id(lobby.get("channelId"))
+        if channel is not None and lobby.get("messageId"):
+            try:
+                await channel.get_partial_message(int(lobby["messageId"])).edit(content=None, embed=lobby_embed(lobby), view=None)
+            except discord.HTTPException as e:  # deleted, or no access: nothing left to close
+                print(f"Couldn't close lobby #{lobby['id']}'s post: {e}")
+        await bot_api("POST", "/lobbies/closed", {"id": lobby["id"]})
 
 
 async def announcements_loop():
-    """Post when betting closes on its timer, results of website uploads, and season champions."""
+    """Close expired lobbies, and post when betting closes on its timer, results of website uploads, and season champions."""
     await bot.wait_until_ready()
     while not bot.is_closed():
         try:
+            await close_expired_lobbies()
+
             status, data = await bot_api("GET", "/tables/locked")
             for table in data.get("tables", []) if status == 200 else []:
                 channel = await channel_by_id(table.get("channelId"))
                 if channel is not None:
                     bets = table["bets"]
                     staked = sum(b["stake"] for b in bets)
+                    pot = sum(p["total"] for p in table.get("pots", []) if p["status"] == "started")
                     accepted = [c for c in table.get("challenges", []) if c["status"] == "accepted"]
                     duels = f", {len(accepted)} {'challenge' if len(accepted) == 1 else 'challenges'}" if accepted else ""
                     await channel.send(
                         f":lock: Bets are locked on table #{table['id']} ({table_names(table)}): "
-                        f"{len(bets)} {'bet' if len(bets) == 1 else 'bets'}{duels}, {staked} seeds riding. "
+                        f"{len(bets)} {'bet' if len(bets) == 1 else 'bets'}{duels}, {staked} seeds riding"
+                        f"{f', plus a {pot}-seed pot' if pot else ''}. "
                         f"Good luck! Everything settles when the scoresheet is uploaded."
                     )
                 await bot_api("POST", "/tables/locked", {"id": table["id"]})
@@ -967,7 +1098,7 @@ async def announcements_loop():
             status, data = await bot_api("GET", "/tables/settled")
             for s in data.get("tables", []) if status == 200 else []:
                 channel = await channel_by_id(s.get("channelId"))
-                if channel is not None and (s["bets"] or s["challenges"]):
+                if channel is not None and (s["bets"] or s.get("pots") or s["challenges"]):
                     await channel.send(format_settlement(s, s.get("names")))
                 await bot_api("POST", "/tables/settled", {"id": s["tableId"]})
 
@@ -1029,7 +1160,7 @@ async def selection_autocomplete(interaction: discord.Interaction, current: str)
                 if add(f"{m['title']}: {s['label']} ({american_odds(s['probability'])})", s["id"]):
                     return choices
     # Futures show when there's no table or you search for them
-    if interaction.command and interaction.command.name in ("bet", "challenge") and (not table or needle):
+    if not table or needle:
         try:
             board = await futures_board()
         except Exception:
@@ -1070,70 +1201,6 @@ async def bet_command(
     })
     _futures_cache["at"] = 0
     await send_bet_result(interaction, status, data, stake)
-
-
-@bot.tree.command(name="challenge", description="Bet someone head to head. No pick: you outscore them in your next game together")
-@app_commands.describe(
-    opponent="Who you're challenging",
-    stake="Seeds each of you puts up (winner takes both)",
-    pick="Optional: a line you're backing, from an open game or this month's futures. Leave empty to duel on your next game",
-    table="Table number, if more than one is open",
-)
-@app_commands.autocomplete(pick=selection_autocomplete)
-async def challenge_command(
-    interaction: discord.Interaction,
-    opponent: discord.User,
-    stake: app_commands.Range[int, 1, 1_000_000],
-    pick: Optional[str] = None,
-    table: Optional[int] = None,
-):
-    await interaction.response.defer()
-    if opponent.bot:
-        await interaction.followup.send("Bots don't bet.", ephemeral=True)
-        return
-    status, data = await bot_api("POST", "/challenges", {
-        "challenger": interaction.user.name,
-        "opponent": opponent.name,
-        "tableId": table,
-        "selection": pick,
-        "stake": stake,
-        "channelId": str(interaction.channel_id) if interaction.channel_id else None,
-    })
-    if status != 201:
-        await interaction.followup.send(data.get("error", "Couldn't create that challenge."), ephemeral=True)
-        return
-    c = data["challenge"]
-    p = data.get("probability")
-    me, them = interaction.user.name, opponent.name
-    pot = f"{c['stake']} seeds each, winner takes **{c['stake'] * 2}**."
-    if c["kind"] == "duel":
-        odds = f"\nThe model gives {me} a {round(p * 100)}% chance head to head." if p is not None else ""
-        title = ":crossed_swords: Duel!"
-        body = (
-            f"**{me}** bets they outscore **{them}** in their next game together.{odds}\n\n"
-            f"{pot} Settles on the next game you both play, and a tie refunds you both. Accept within a day."
-        )
-        url = None
-    elif c["kind"] == "future":
-        odds = f" ({american_odds(p)})" if p is not None else ""
-        title = ":crossed_swords: Futures challenge"
-        body = (
-            f"**{me}** says **{c['marketTitle']}: {c['label']}**{odds}.\n**{them}**, you'd be taking the field.\n\n"
-            f"{pot} Settles when the month ends. Accept within a day."
-        )
-        url = f"{SITE_BASE_URL}/bets"
-    else:
-        title = f":crossed_swords: Challenge on table #{c['tableId']}"
-        body = (
-            f"**{me}** says **{c['marketTitle']}: {c['label']}**.\n**{them}**, you'd be taking the other side.\n\n"
-            f"{pot} Accept before betting locks."
-        )
-        url = table_url(c["tableId"])
-    embed = discord.Embed(title=title, url=url, description=body, color=discord.Color.red())
-    view = discord.ui.View(timeout=None)
-    view.add_item(ChallengeButton(c["id"], "accept"))
-    view.add_item(ChallengeButton(c["id"], "decline"))
-    await interaction.followup.send(content=opponent.mention, embed=embed, view=view)
 
 
 @bot.tree.command(name="futures", description="This month's futures: top rating, most games, most wins")
@@ -1201,6 +1268,14 @@ async def mybets_command(interaction: discord.Interaction):
     for f in data.get("futures", [])[:3]:
         result = {"won": f"+{f['payout'] - f['stake']}", "lost": f"-{f['stake']}", "open": f"{f['stake']} to win {f['payout']}"}[f["status"]]
         lines.append(f":crystal_ball: {f['marketTitle']}: {f['label']}: {result}")
+    for p in data.get("pots", [])[:3]:
+        rivals = ", ".join(x["username"] for x in p["players"] if x["username"].lower() != me)
+        payout = next(x["payout"] for x in p["players"] if x["username"].lower() == me)
+        if p["status"] == "settled":
+            result = f"+{payout - p['stake']}" if payout else f"-{p['stake']}"
+        else:
+            result = "refunded" if p["status"] == "void" else f"{p['stake']} in, {p['total']} in the pot"
+        lines.append(f":crossed_swords: #{p['tableId']} pot vs {rivals}: {result}")
     for c in data.get("challenges", [])[:3]:
         other = c["opponent"] if c["challenger"] == me else c["challenger"]
         if c["status"] == "settled":
@@ -1229,7 +1304,7 @@ async def mybets_command(interaction: discord.Interaction):
     season = data.get("season", {})
     embed = discord.Embed(
         title=f"{data.get('balance', 0):,} seeds",
-        description=(" · ".join(stats) + "\n\n" if stats else "") + ("\n".join(lines) or "No bets yet. Start a game with `/startgame`, then `/bet`."),
+        description=(" · ".join(stats) + "\n\n" if stats else "") + ("\n".join(lines) or "No bets yet. Start a game with `/play`, then `/bet`."),
         color=discord.Color.gold(),
     )
     if trophies:
@@ -1246,7 +1321,7 @@ async def seeds_command(interaction: discord.Interaction):
     rows = [r for r in data.get("standings", []) if r["bets"] or r["balance"] != 1000]
     season = data.get("season", {})
     if not rows:
-        await interaction.followup.send("Nobody has bet this month. Start a game with `/startgame`.")
+        await interaction.followup.send("Nobody has bet this month. Start a game with `/play`.")
         return
     medals = [":first_place:", ":second_place:", ":third_place:"]
     lines = []

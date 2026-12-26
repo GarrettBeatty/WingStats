@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireBot } from "@/lib/bot-auth";
 import { betErrorResponse } from "@/lib/bet-errors";
-import { BetError, balanceOf, betsFor, challengesFor, placeBet } from "@/lib/betting";
+import { BetError, balanceOf, betsFor, challengesFor, placeBet, potsWhere } from "@/lib/betting";
 import { ACHIEVEMENTS, standingFor, standings } from "@/lib/bettor-stats";
 import { currentSeason, futureBetsFor, housekeeping, placeFutureBet } from "@/lib/seasons";
 
@@ -12,14 +12,15 @@ export async function GET(request: NextRequest) {
     await housekeeping();
     const username = request.nextUrl.searchParams.get("username");
     if (username) {
-      const [balance, bets, futures, challenges, standing] = await Promise.all([
+      const [balance, bets, futures, challenges, pots, standing] = await Promise.all([
         balanceOf(username),
         betsFor(username),
         futureBetsFor(username, undefined, 10),
         challengesFor(username),
+        potsWhere({ username }, 10),
         standingFor(username),
       ]);
-      return NextResponse.json({ username, balance, bets, futures, challenges, standing, achievements: ACHIEVEMENTS, season: currentSeason() });
+      return NextResponse.json({ username, balance, bets, futures, challenges, pots, standing, achievements: ACHIEVEMENTS, season: currentSeason() });
     }
     return NextResponse.json({ standings: await standings(), achievements: ACHIEVEMENTS, season: currentSeason() });
   } catch (error) {

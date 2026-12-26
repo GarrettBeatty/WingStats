@@ -1,133 +1,28 @@
 /**
- * Bettor-vs-bettor challenges. Three kinds:
+ * Bettor-vs-bettor challenges from before /play. Nothing creates them any
+ * more, but open ones can still be answered, settled and refunded. Three kinds:
  *
- * - table:  one side of a line on an open /startgame table (see betting.ts)
- * - duel:   "I outscore you in our next game together". No table needed; the
- *           next uploaded game with both players settles it, and a tie refunds
+ * - table:  one side of a line on a betting table (see betting.ts)
+ * - duel:   "I outscore you in our next game together". The next uploaded game
+ *           with both players settles it, and a tie refunds
  * - future: one side of a month-long futures line, settled at season end
  *
  * The challenger backs their side and the opponent takes the other. Both put
  * up the same stake and the winner takes both.
  */
 import type { Game } from "@/types/wingspan";
-import { getAllGames } from "@/lib/db";
 import { loadPlayerDirectory, type PlayerDirectory } from "@/lib/players";
 import { participants } from "@/lib/analytics";
-import { buildBoard } from "@/lib/board";
 import {
-  BetError,
   challengeView,
-  createChallenge as createTableChallenge,
   credit,
   db,
-  debit,
   now,
   respondToChallenge as respond,
   type ChallengeRow,
   type ChallengeView,
 } from "@/lib/betting";
-import { currentSeason, futuresBoard, housekeeping } from "@/lib/seasons";
-
-export interface ChallengeInput {
-  challenger: string;
-  opponent: string;
-  /** Empty for a duel; a futures id for a futures challenge; otherwise a table line. */
-  selection?: string | null;
-  tableId?: number | null;
-  stake: number;
-  channelId?: string | null;
-}
-
-export interface CreatedChallenge {
-  challenge: ChallengeView;
-  balance: number;
-  /** The model's chance the challenger's side wins, for context. */
-  probability: number | null;
-}
-
-/** A Discord name's player id (as used in games), or null if they've never been linked to a Wingspan name. */
-function playerId(name: string, dir: PlayerDirectory): string | null {
-  const identity = dir.resolvePlayerIdentity(name);
-  return identity.isRegistered && identity.discordUsername ? identity.discordUsername.toLowerCase() : null;
-}
-
-export async function createChallenge(input: ChallengeInput): Promise<CreatedChallenge> {
-  await housekeeping();
-  const c = input.challenger.toLowerCase();
-  const o = input.opponent.toLowerCase();
-  if (c === o) throw new BetError("You can't challenge yourself");
-  const selection = input.selection?.trim() || null;
-
-  if (!selection) return createDuel(c, o, input);
-  if (selection.startsWith("future:")) return createFutureChallenge(c, o, selection, input);
-
-  const { challenge, balance } = await createTableChallenge(c, o, input.tableId ?? null, selection, input.stake, input.channelId ?? null);
-  const table = await db().prepare("SELECT board FROM bet_tables WHERE id = ?").bind(challenge.tableId).first<{ board: string }>();
-  const board = table ? (JSON.parse(table.board) as { board: { markets: { selections: { id: string; probability: number }[] }[] } }).board : null;
-  const probability = board?.markets.flatMap((m) => m.selections).find((s) => s.id === selection)?.probability ?? null;
-  return { challenge, balance, probability };
-}
-
-async function createDuel(c: string, o: string, input: ChallengeInput): Promise<CreatedChallenge> {
-  const [games, dir] = await Promise.all([getAllGames(), loadPlayerDirectory()]);
-  const me = playerId(c, dir);
-  const them = playerId(o, dir);
-  if (!me) throw new BetError("Duels are between players, and you haven't played a game yet. Pick a line to challenge them on instead.");
-  if (!them) throw new BetError(`${input.opponent} hasn't played a game yet, so there's nothing to duel on. Pick a line instead.`);
-
-  const open = await db()
-    .prepare(
-      `SELECT id FROM challenges WHERE kind = 'duel' AND status IN ('pending', 'accepted')
-         AND ((challenger = ?1 AND opponent = ?2) OR (challenger = ?2 AND opponent = ?1))`,
-    )
-    .bind(c, o)
-    .first<{ id: number }>();
-  if (open) throw new BetError(`You two already have a duel going (#${open.id}). It settles on your next game together.`);
-
-  // The model's head-to-head chance, so both sides know what they're getting into.
-  let probability: number | null = null;
-  try {
-    const board = buildBoard(games, dir, [me, them]);
-    probability = board.markets.find((m) => m.id === "winner")?.selections.find((s) => s.id === `winner:${me}`)?.probability ?? null;
-  } catch {
-    probability = null;
-  }
-
-  const balance = await debit(c, input.stake);
-  const row = await db()
-    .prepare(
-      `INSERT INTO challenges (kind, challenger, opponent, selection_id, label, market_title, stake, created_at, channel_id)
-       VALUES ('duel', ?, ?, ?, ?, 'Next game together', ?, ?, ?) RETURNING *`,
-    )
-    .bind(c, o, `duel:${me}:${them}`, `${c} outscores ${o}`, input.stake, now(), input.channelId ?? null)
-    .first<ChallengeRow>();
-  return { challenge: challengeView(row!), balance, probability };
-}
-
-async function createFutureChallenge(c: string, o: string, selection: string, input: ChallengeInput): Promise<CreatedChallenge> {
-  const board = await futuresBoard();
-  const [, season, , backed] = selection.split(":");
-  if (season !== board.season) throw new BetError("That season is over");
-  const market = board.markets.find((m) => m.selections.some((s) => s.id === selection));
-  const sel = market?.selections.find((s) => s.id === selection);
-  if (!market || !sel) throw new BetError("That futures line isn't on the board right now");
-
-  // Same rule as everywhere: if you're in the race you can only back yourself,
-  // and nobody takes the "no" on themselves.
-  const inRace = (name: string) => market.selections.some((s) => s.id.endsWith(`:${name}`));
-  if (inRace(c) && backed !== c) throw new BetError(`You're in the ${market.title.toLowerCase()} race, so you can only back yourself`);
-  if (backed === o) throw new BetError(`${input.opponent} can't take the other side of a line about themselves`);
-
-  const balance = await debit(c, input.stake);
-  const row = await db()
-    .prepare(
-      `INSERT INTO challenges (kind, season, challenger, opponent, selection_id, label, market_title, stake, created_at, channel_id)
-       VALUES ('future', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-    )
-    .bind(season, c, o, sel.id, sel.label, market.title, input.stake, now(), input.channelId ?? null)
-    .first<ChallengeRow>();
-  return { challenge: challengeView(row!), balance, probability: sel.probability };
-}
+import { currentSeason, housekeeping } from "@/lib/seasons";
 
 export async function respondToChallenge(id: number, username: string, accept: boolean) {
   await housekeeping();

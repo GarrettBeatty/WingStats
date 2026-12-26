@@ -1,7 +1,7 @@
 /**
  * Play-money betting on the sportsbook board.
  *
- * Flow: someone opens a table for tonight's lineup (the board's markets are
+ * Flow: a /play lobby (lobbies.ts) opens a table for tonight's lineup (the board's markets are
  * frozen then), people bet seeds until the table locks, and the first game
  * uploaded with exactly that lineup settles every bet. Tables that never get
  * a game are voided after EXPIRE_HOURS and their stakes refunded.
@@ -16,7 +16,7 @@ import { env } from "cloudflare:workers";
 import type { Game } from "@/types/wingspan";
 import { getAllGames } from "@/lib/db";
 import { loadPlayerDirectory, type PlayerDirectory } from "@/lib/players";
-import { participants } from "@/lib/analytics";
+import { identityOf, participants } from "@/lib/analytics";
 import { backs, buildBoard, gradeBoard, type Board, type Selection } from "@/lib/board";
 
 export const START_BALANCE = 1000;
@@ -94,6 +94,32 @@ export interface ChallengeRow {
   announced: number;
 }
 
+export interface LobbyRow {
+  id: number;
+  host: string;
+  stake: number;
+  invite_only: number;
+  lock_minutes: number;
+  status: "open" | "started" | "settled" | "expired" | "cancelled" | "void";
+  table_id: number | null;
+  created_at: string;
+  expires_at: string;
+  settled_at: string | null;
+  channel_id: string | null;
+  message_id: string | null;
+  closed_announced: number;
+}
+
+/** What the players in a /play game put up. The top scorer among them takes it; ties split it. */
+export interface PotView {
+  lobbyId: number;
+  tableId: number;
+  stake: number;
+  total: number;
+  status: "started" | "settled" | "void";
+  players: { username: string; payout: number }[];
+}
+
 export interface Leg {
   selectionId: string;
   label: string;
@@ -148,6 +174,7 @@ export interface TableView {
   board: Board;
   bets: BetView[];
   challenges: ChallengeView[];
+  pots: PotView[];
 }
 
 const lineupKey = (ids: string[]) => [...ids].sort().join("|");
@@ -213,10 +240,35 @@ export function moveLines(board: Board, bets: BetView[]): Board {
   };
 }
 
+/** Pots on started games: a table's, a bettor's, or everyone's. Newest first. */
+export async function potsWhere(filter: { tableId?: number; username?: string } = {}, limit = -1): Promise<PotView[]> {
+  const { results } = await db()
+    .prepare(
+      `SELECT l.id, l.table_id, l.stake, l.status, p.username, p.payout
+         FROM (SELECT * FROM lobbies WHERE stake > 0 AND table_id IS NOT NULL
+                  AND (?1 IS NULL OR table_id = ?1)
+                  AND (?2 IS NULL OR id IN (SELECT lobby_id FROM lobby_players WHERE username = ?2 AND state = 'joined'))
+                ORDER BY id DESC LIMIT ?3) l
+         JOIN lobby_players p ON p.lobby_id = l.id AND p.state = 'joined' AND p.username IS NOT NULL
+        ORDER BY l.id DESC, p.rowid`,
+    )
+    .bind(filter.tableId ?? null, filter.username ?? null, limit)
+    .all<{ id: number; table_id: number; stake: number; status: PotView["status"]; username: string; payout: number }>();
+  const pots = new Map<number, PotView>();
+  for (const r of results) {
+    if (!pots.has(r.id)) pots.set(r.id, { lobbyId: r.id, tableId: r.table_id, stake: r.stake, total: 0, status: r.status, players: [] });
+    const pot = pots.get(r.id)!;
+    pot.total += r.stake;
+    pot.players.push({ username: r.username, payout: r.payout });
+  }
+  return [...pots.values()];
+}
+
 async function tableView(t: TableRow): Promise<TableView> {
-  const [{ results: bets }, { results: challenges }] = await Promise.all([
+  const [{ results: bets }, { results: challenges }, pots] = await Promise.all([
     db().prepare("SELECT * FROM bets WHERE table_id = ? ORDER BY created_at").bind(t.id).all<BetRow>(),
     db().prepare("SELECT * FROM challenges WHERE table_id = ? ORDER BY id").bind(t.id).all<ChallengeRow>(),
+    potsWhere({ tableId: t.id }),
   ]);
   const snapshot = JSON.parse(t.board) as Snapshot;
   const views = bets.map(betView);
@@ -234,6 +286,7 @@ async function tableView(t: TableRow): Promise<TableView> {
     board: moveLines(snapshot.board, views),
     bets: views,
     challenges: challenges.map(challengeView),
+    pots,
   };
 }
 
@@ -297,8 +350,46 @@ async function expireStaleChallenges() {
   }
 }
 
-/** Void tables that never got a game, refunding their bets and challenges. */
+/**
+ * Give everyone in a lobby their stake back, if it's still in `status`. Batch
+ * it with the update that moves the lobby on, so it can only happen once.
+ */
+export const refundLobby = (id: number, status: LobbyRow["status"]) =>
+  db()
+    .prepare(
+      `UPDATE bettors SET balance = balance + (SELECT stake FROM lobbies WHERE id = ?1)
+        WHERE EXISTS (SELECT 1 FROM lobbies WHERE id = ?1 AND status = ?2)
+          AND username IN (SELECT username FROM lobby_players WHERE lobby_id = ?1 AND state = 'joined' AND username IS NOT NULL)`,
+    )
+    .bind(id, status);
+
+/** A start that died before its table opened counts as abandoned this long after the lobby's deadline. */
+const START_GRACE_MINUTES = 5;
+
+/** Close lobbies nobody started in time, refunding the stakes. */
+async function expireLobbies() {
+  const at = now();
+  const abandoned = new Date(Date.now() - START_GRACE_MINUTES * 60_000).toISOString();
+  const { results } = await db()
+    .prepare(
+      `SELECT id, status FROM lobbies WHERE (status = 'open' AND expires_at <= ?)
+          OR (status = 'started' AND table_id IS NULL AND expires_at <= ?)`,
+    )
+    .bind(at, abandoned)
+    .all<{ id: number; status: LobbyRow["status"] }>();
+  for (const { id, status } of results) {
+    await db().batch([
+      refundLobby(id, status),
+      db()
+        .prepare("UPDATE lobbies SET status = 'expired', settled_at = ?, closed_announced = 0 WHERE id = ? AND status = ?")
+        .bind(at, id, status),
+    ]);
+  }
+}
+
+/** Void tables that never got a game, refunding their bets, pots and challenges. */
 export async function expireStaleTables() {
+  await expireLobbies();
   await expireStaleChallenges();
   const cutoff = new Date(Date.now() - EXPIRE_HOURS * 3600_000).toISOString();
   const { results } = await db()
@@ -307,7 +398,15 @@ export async function expireStaleTables() {
     .all<{ id: number }>();
   for (const { id } of results) {
     const at = now();
+    const { results: lobbies } = await db()
+      .prepare("SELECT id FROM lobbies WHERE table_id = ? AND status = 'started'")
+      .bind(id)
+      .all<{ id: number }>();
     await db().batch([
+      ...lobbies.flatMap((l) => [
+        refundLobby(l.id, "started"),
+        db().prepare("UPDATE lobbies SET status = 'void', settled_at = ? WHERE id = ? AND status = 'started'").bind(at, l.id),
+      ]),
       db().prepare(
         `UPDATE bettors SET balance = balance + COALESCE((SELECT SUM(stake) FROM bets WHERE bets.table_id = ? AND bets.status = 'open' AND bets.username = bettors.username), 0)`,
       ).bind(id),
@@ -324,7 +423,7 @@ export async function expireStaleTables() {
   }
 }
 
-/** Open a table. `channelId` is where /startgame ran; the bot posts there when betting closes. */
+/** Open a table. `channelId` is where /play ran; the bot posts there when betting closes. */
 export async function openTable(
   createdBy: string,
   names: string[],
@@ -404,7 +503,7 @@ export async function markLockAnnounced(id: number) {
   await db().prepare("UPDATE bet_tables SET lock_announced = 1 WHERE id = ?").bind(id).run();
 }
 
-/** The table a bet or challenge is for: the one named, or the newest taking bets. */
+/** The table a bet is for: the one named, or the newest taking bets. */
 async function bettableTable(tableId: number | null): Promise<TableRow> {
   const row = tableId
     ? await db().prepare("SELECT * FROM bet_tables WHERE id = ?").bind(tableId).first<TableRow>()
@@ -412,7 +511,7 @@ async function bettableTable(tableId: number | null): Promise<TableRow> {
         .prepare("SELECT * FROM bet_tables WHERE status = 'open' AND locks_at > ? ORDER BY id DESC LIMIT 1")
         .bind(now())
         .first<TableRow>();
-  if (!row) throw new BetError(tableId ? `No table #${tableId}` : "No table is taking bets. Start one with /startgame", 404);
+  if (!row) throw new BetError(tableId ? `No table #${tableId}` : "No table is taking bets. Start a game with /play", 404);
   if (row.status !== "open" || row.locks_at <= now()) throw new BetError(`Betting on table #${row.id} is closed`);
   return row;
 }
@@ -458,41 +557,7 @@ export async function placeBet(
 }
 
 // ---------------------------------------------------------------- challenges
-
-export async function createChallenge(
-  challenger: string,
-  opponent: string,
-  tableId: number | null,
-  selectionId: string,
-  stake: number,
-  channelId: string | null = null,
-): Promise<{ challenge: ChallengeView; balance: number; table: TableView }> {
-  await expireStaleTables();
-  const c = challenger.toLowerCase();
-  const o = opponent.toLowerCase();
-  if (c === o) throw new BetError("You can't challenge yourself");
-  const row = await bettableTable(tableId);
-  const table = await tableView(row);
-  const market = table.board.markets.find((m) => m.selections.some((s) => s.id === selectionId));
-  const sel = market?.selections.find((s) => s.id === selectionId);
-  if (!market || !sel) throw new BetError(`Unknown line: ${selectionId}`);
-
-  // The challenger backs the line and the opponent takes the other side.
-  const backed = backs(selectionId);
-  if (table.playerIds.includes(c) && backed !== c) throw new BetError(SELF_ONLY);
-  if (table.playerIds.includes(o) && (backed === null || backed === o)) {
-    throw new BetError(`${opponent} is playing, so they can't take the other side of a line about themselves or the whole table`);
-  }
-
-  const balance = await debit(c, stake);
-  const created = await db()
-    .prepare(
-      "INSERT INTO challenges (kind, table_id, challenger, opponent, selection_id, label, market_title, stake, created_at, channel_id) VALUES ('table', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
-    )
-    .bind(row.id, c, o, sel.id, sel.label, market.title, stake, now(), channelId)
-    .first<ChallengeRow>();
-  return { challenge: challengeView(created!), balance, table };
-}
+// Nothing creates these any more (/play replaced them); they're here so old ones can finish.
 
 /**
  * The opponent accepts (their stake is taken) or declines (the challenger is
@@ -551,6 +616,14 @@ export interface SettledChallenge {
   winner: string;
 }
 
+export interface SettledPot {
+  stake: number;
+  total: number;
+  players: string[];
+  /** More than one when the top score was tied. */
+  winners: { username: string; payout: number }[];
+}
+
 export interface Recap {
   biggestWinner?: { username: string; profit: number };
   longshot?: { username: string; probability: number; payout: number; legs: string[] };
@@ -561,7 +634,31 @@ export interface Settlement {
   tableId: number;
   bets: SettledBet[];
   challenges: SettledChallenge[];
+  pots: SettledPot[];
   recap: Recap;
+}
+
+const settledPot = (p: PotView): SettledPot => ({
+  stake: p.stake,
+  total: p.total,
+  players: p.players.map((x) => x.username),
+  winners: p.players.filter((x) => x.payout > 0),
+});
+
+/** Split a pot between the top scorers, handing out any odd seeds one at a time. */
+export function splitPot(pot: PotView, scoreOf: (username: string) => number): PotView {
+  const best = Math.max(...pot.players.map((p) => scoreOf(p.username)));
+  const winners = pot.players.filter((p) => scoreOf(p.username) === best);
+  const share = Math.floor(pot.total / winners.length);
+  const odd = pot.total % winners.length;
+  return {
+    ...pot,
+    status: "settled",
+    players: pot.players.map((p) => {
+      const i = winners.indexOf(p);
+      return { ...p, payout: i < 0 ? 0 : share + (i < odd ? 1 : 0) };
+    }),
+  };
 }
 
 /** The fun part of the settlement message. */
@@ -617,9 +714,10 @@ export async function settleForGame(game: Game, dir?: PlayerDirectory): Promise<
   const results = new Map<string, Selection>();
   for (const m of snapshot.board.markets) for (const s of m.selections) results.set(s.id, s);
 
-  const [{ results: open }, { results: challenges }] = await Promise.all([
+  const [{ results: open }, { results: challenges }, pots] = await Promise.all([
     db().prepare("SELECT * FROM bets WHERE table_id = ? AND status = 'open'").bind(table.id).all<BetRow>(),
     db().prepare("SELECT * FROM challenges WHERE table_id = ? AND status IN ('pending', 'accepted')").bind(table.id).all<ChallengeRow>(),
+    potsWhere({ tableId: table.id }),
   ]);
   const settled: SettledBet[] = [];
   const settledChallenges: SettledChallenge[] = [];
@@ -654,20 +752,37 @@ export async function settleForGame(game: Game, dir?: PlayerDirectory): Promise<
     statements.push(credit(winner, c.stake * 2));
     settledChallenges.push({ challenger: c.challenger, opponent: c.opponent, label: `${c.market_title}: ${c.label}`, stake: c.stake, winner });
   }
+  const scores = new Map(people.map((p) => [p.id, p.score]));
+  const settledPots = pots
+    .filter((p) => p.status === "started")
+    .map((p) => splitPot(p, (username) => scores.get(identityOf(username, directory).id) ?? 0));
+  for (const pot of settledPots) {
+    for (const p of pot.players) {
+      if (!p.payout) continue;
+      statements.push(credit(p.username, p.payout));
+      statements.push(
+        db().prepare("UPDATE lobby_players SET payout = ? WHERE lobby_id = ? AND username = ?").bind(p.payout, pot.lobbyId, p.username),
+      );
+    }
+  }
+  statements.push(
+    db().prepare("UPDATE lobbies SET status = 'settled', settled_at = ? WHERE table_id = ? AND status = 'started'").bind(at, table.id),
+  );
   statements.push(
     db()
       .prepare("UPDATE bet_tables SET status = 'settled', game_id = ?, settled_at = ?, board = ?, settle_announced = 0 WHERE id = ?")
       .bind(game.id, at, JSON.stringify(snapshot), table.id),
   );
   await db().batch(statements);
-  return { tableId: table.id, bets: settled, challenges: settledChallenges, recap: recapOf(settled) };
+  return { tableId: table.id, bets: settled, challenges: settledChallenges, pots: settledPots.map(settledPot), recap: recapOf(settled) };
 }
 
 /** Rebuild a settled table's results from the database. */
 export async function settlementOf(tableId: number): Promise<Settlement> {
-  const [{ results: bets }, { results: challenges }] = await Promise.all([
+  const [{ results: bets }, { results: challenges }, pots] = await Promise.all([
     db().prepare("SELECT * FROM bets WHERE table_id = ? AND status IN ('won', 'lost') ORDER BY id").bind(tableId).all<BetRow>(),
     db().prepare("SELECT * FROM challenges WHERE table_id = ? AND status = 'settled' ORDER BY id").bind(tableId).all<ChallengeRow>(),
+    potsWhere({ tableId }),
   ]);
   const settled: SettledBet[] = bets.map((row) => {
     const legs = JSON.parse(row.legs) as Leg[];
@@ -691,6 +806,7 @@ export async function settlementOf(tableId: number): Promise<Settlement> {
       stake: c.stake,
       winner: c.winner ?? c.opponent,
     })),
+    pots: pots.filter((p) => p.status === "settled").map(settledPot),
     recap: recapOf(settled),
   };
 }
@@ -726,7 +842,9 @@ export async function bailout(username: string): Promise<number> {
     .prepare(
       `SELECT (SELECT COUNT(*) FROM bets WHERE username = ?1 AND status = 'open')
             + (SELECT COUNT(*) FROM future_bets WHERE username = ?1 AND status = 'open')
-            + (SELECT COUNT(*) FROM challenges WHERE (challenger = ?1 OR opponent = ?1) AND status IN ('pending', 'accepted')) AS n`,
+            + (SELECT COUNT(*) FROM challenges WHERE (challenger = ?1 OR opponent = ?1) AND status IN ('pending', 'accepted'))
+            + (SELECT COUNT(*) FROM lobby_players p JOIN lobbies l ON l.id = p.lobby_id
+                WHERE p.username = ?1 AND p.state = 'joined' AND l.stake > 0 AND l.status IN ('open', 'started')) AS n`,
     )
     .bind(username)
     .first<{ n: number }>();

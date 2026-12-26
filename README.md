@@ -112,16 +112,15 @@ The deploy command applies any new D1 migrations, then builds the site and both 
 
 Play-money betting (seeds). Each calendar month is a season: everyone starts with 1,000, the top bankroll at month's end is champion, and everyone resets.
 
-- `/startgame @a @b [...] [minutes]`: open betting on a game that's about to start. The post has a button per player for quick bets on the winner and a "lock of the night". Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
+- `/play [@a @b ...] [stake] [others] [minutes]`: get a game going. Tagged people can join or decline; tag nobody and anyone can join. Once two or more are in, anyone who's in can press Start game, which opens betting on whoever joined. A lobby nobody starts closes after 15 minutes. With a `stake`, everyone who joins puts it in and the top scorer takes the pot (ties split it). Names typed in `others` are in automatically but not in the pot. The started post has a button per player for quick bets on the winner and a "lock of the night". Bets lock after 10 minutes (or `minutes`), and the bot posts when they do
 - `/bet <stake> <pick1> [pick2-4]`: bet on any line from the board; start typing to search. Two or more picks make a parlay. Search "futures" for month-long bets (top rating, most games, most wins)
-- `/challenge @someone <stake> [pick]`: with no pick, a duel: you bet you outscore them in your next game together (a tie refunds both). With a pick, you back a line from an open game or this month's futures and they take the other side. Winner takes both stakes; unanswered challenges are refunded after a day
 - `/futures`: this month's futures board
 - `/lock`: close betting early
 - `/mybets`: your seeds, stats, achievements and recent bets
 - `/seeds`: this season's standings
 - `/bailout`: back up to 100 seeds if you're broke, once a day
 
-Lines move as bets come in. Players at a table can only bet on themselves (to win, their points over, their side of spreads and head-to-heads). Bets and challenges settle automatically when that lineup's scoresheet is uploaded, and the bot posts the results with the biggest winner, longshot and worst beat. Tables with no game are voided after 12 hours and stakes refunded. The web board is at `/odds?table=N`, and standings, futures, champions and achievements are at `/bets`.
+Lines move as bets come in. Players at a table can only bet on themselves (to win, their points over, their side of spreads and head-to-heads). Bets and pots settle automatically when that lineup's scoresheet is uploaded, and the bot posts the results with the biggest winner, longshot and worst beat. Tables with no game are voided after 12 hours and stakes refunded. The web board is at `/odds?table=N`, and standings, futures, champions and achievements are at `/bets`.
 - `/recent [count]`: show recent games
 - `/register <name>`: register your Discord username to a Wingspan name
 - `/mynames`: show your registered Wingspan names

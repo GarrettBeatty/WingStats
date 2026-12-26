@@ -398,6 +398,9 @@ export async function ensureSeason(at = new Date()) {
         WHERE EXISTS (SELECT 1 FROM bets x WHERE x.username = b.username AND x.created_at >= ?1)
            OR EXISTS (SELECT 1 FROM future_bets f WHERE f.username = b.username AND f.created_at >= ?1)
            OR EXISTS (SELECT 1 FROM challenges c WHERE (c.challenger = b.username OR c.opponent = b.username) AND c.created_at >= ?1)
+           OR EXISTS (SELECT 1 FROM lobby_players p JOIN lobbies l ON l.id = p.lobby_id
+                       WHERE p.username = b.username AND p.state = 'joined' AND l.stake > 0
+                         AND l.status IN ('started', 'settled') AND l.created_at >= ?1)
         ORDER BY b.balance DESC`,
     )
     .bind(since)

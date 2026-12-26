@@ -62,6 +62,14 @@ interface TableChallenge {
   winner: string | null;
 }
 
+interface TablePot {
+  lobbyId: number;
+  stake: number;
+  total: number;
+  status: "started" | "settled" | "void";
+  players: { username: string; payout: number }[];
+}
+
 interface TableInfo {
   id: number;
   createdBy: string;
@@ -72,6 +80,7 @@ interface TableInfo {
   gameId: string | null;
   bets: TableBet[];
   challenges: TableChallenge[];
+  pots: TablePot[];
 }
 
 interface Leg {
@@ -363,6 +372,22 @@ function TableHeader({ table, board }: { table: TableInfo; board: Board }) {
 function TableBets({ table, format }: { table: TableInfo; format: Format }) {
   return (
     <section className="space-y-3">
+      {table.pots.map((pot) => (
+        <p key={pot.lobbyId} className="rounded-lg border p-3 text-sm">
+          ⚔️ <span className="font-medium">{pot.total}-seed pot</span> · {pot.players.map((p) => p.username).join(", ")} put in{" "}
+          {pot.stake} each.{" "}
+          <span className="text-muted-foreground">
+            {pot.status === "settled"
+              ? pot.players
+                  .filter((p) => p.payout > 0)
+                  .map((p) => `${p.username} won ${p.payout}`)
+                  .join(", ")
+              : pot.status === "void"
+                ? "Refunded"
+                : "Top scorer takes it"}
+          </span>
+        </p>
+      ))}
       <h2 className="text-lg font-semibold">Bets on this table</h2>
       {table.bets.length === 0 ? (
         <p className="text-sm text-muted-foreground">No bets yet.</p>
