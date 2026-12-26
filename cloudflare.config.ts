@@ -1,9 +1,15 @@
 import { bindings, defineConfig, defineContainer, defineWorker, exports, triggers } from "cf/config";
 
-// Python OCR service (unchanged ScoreBird image). Started on demand by /api/parse.
+// Python OCR service. Started on demand by /api/parse. Pinned to an image that's
+// already in Cloudflare's registry: rebuilding it on every deploy meant pushing a
+// large layer that often timed out, which left the bot on its old version.
+// To ship changes in scorebird-service/ or ScoreBird, see "Updating ScoreBird" in the README.
 const scorebird = defineContainer({
   name: "wingstats-scorebird",
-  image: { dockerfile: "./scorebird-service/Dockerfile" },
+  image: {
+    reference:
+      "registry.cloudflare.com/1150d7d85d522a8543581437d81254e0/wingstats-scorebird@sha256:d440a204f445d217367728949670e1e46a6ca5a8e819606fa493ca2f9329ac8e",
+  },
   instanceType: "basic", // 1 GiB: OpenCV + Tesseract + sklearn
   maxInstances: 2,
 });

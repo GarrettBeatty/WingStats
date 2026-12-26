@@ -101,7 +101,16 @@ Cloudflare builds and deploys on every push to `main` through its GitHub integra
    | Non-production branch builds | Off (Workers with Containers get no preview URLs) |
    | Build variable `D1_DATABASE_ID` | The D1 database ID |
 
-The deploy command applies any new D1 migrations, then builds the site and both container images and rolls them out.
+The deploy command applies any new D1 migrations, then builds the site and the Discord bot's image and rolls them out.
+
+#### Updating ScoreBird
+
+The ScoreBird image isn't rebuilt on deploy; `cloudflare.config.ts` pins one that's already in Cloudflare's registry. After changing `scorebird-service/` or the ScoreBird repo, push a new image with Docker running, then put the digest it prints in `cloudflare.config.ts` and deploy:
+
+```bash
+docker build --platform linux/amd64 --no-cache -t wingstats-scorebird:$(date +%Y%m%d) scorebird-service
+npx cf containers push -t wingstats-scorebird:$(date +%Y%m%d)
+```
 
 ## Discord Bot Commands
 
