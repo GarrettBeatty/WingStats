@@ -2,17 +2,11 @@
 # ScoreBird Service Dockerfile
 FROM python:3.11-slim
 
-# Install system dependencies for OpenCV and Tesseract
-RUN apt-get update --fix-missing && \
-    apt-get install -y --no-install-recommends \
-    tesseract-ocr \
-    tesseract-ocr-eng \
-    libtesseract-dev \
-    libgl1 \
-    libglib2.0-0 \
-    git \
-    curl \
-    && apt-get clean \
+# Tesseract's English data. The tesserocr and OpenCV wheels bundle their own
+# native libraries, so nothing else is needed. Keep this small: Cloudflare's
+# registry times out on big layers, which fails the whole deploy.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends tesseract-ocr-eng tesseract-ocr-osd \
     && rm -rf /var/lib/apt/lists/*
 
 # Set Tesseract data path
@@ -24,8 +18,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Clone ScoreBird from GitHub (not a pip package)
-RUN git clone --depth 1 https://github.com/GarrettBeatty/ScoreBird.git /app/ScoreBird
+# Get ScoreBird from GitHub (not a pip package)
+ADD https://github.com/GarrettBeatty/ScoreBird.git /app/ScoreBird
 
 # Create signups directory for players.json
 RUN mkdir -p /app/ScoreBird/signups
