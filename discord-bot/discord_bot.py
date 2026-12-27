@@ -913,7 +913,7 @@ def lobby_embed(lobby: dict) -> discord.Embed:
         if status == "cancelled":
             title, note = ":no_entry_sign: Game called off", f"{lobby['host']} called it off.{refund}"
         elif status in ("expired", "void"):
-            title, note = ":hourglass: Lobby closed", f"Nobody started the game in time.{refund}"
+            title, note = ":hourglass: Lobby closed", f"Nobody started the game in time. Please do `/play` to make a new game.{refund}"
         else:
             title, color = ":game_die: Game on!", discord.Color.green()
             note = f"**{pot}** seeds in the pot. Top scorer takes it." if stake else "Bets are open below."
@@ -926,19 +926,53 @@ def lobby_view(lobby: dict) -> Optional[discord.ui.View]:
     if lobby["status"] != "open":
         return None
     view = discord.ui.View(timeout=None)
-    for action in ("join", "leave", "start"):
+    for action in ("join", "leave", "start", "bets"):
         view.add_item(LobbyButton(lobby["id"], action, lobby["stake"]))
     return view
 
 
-class LobbyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lb:(?P<id>\d+):(?P<action>join|leave|start)"):
-    """Join, decline or start on a /play post. Survives bot restarts."""
+def preview_embed(lobby: dict, board: dict) -> discord.Embed:
+    """Every line a pending game would open with, grouped like the odds page."""
+    waiting = [p["name"] for p in lobby["players"] if p["state"] == "invited"]
+    embed = discord.Embed(
+        title=":bar_chart: Bets for this game",
+        description=(
+            "Betting opens when someone presses **Start game**. The odds change if the players do."
+            + (f"\nThese assume {', '.join(waiting)} will join." if waiting else "")
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.set_footer(text="Play money only. Players can only bet on themselves.")
+
+    groups: dict[str, list[str]] = {}
+    for m in board["markets"]:
+        picks = " · ".join(f"{s['label']} **{american_odds(s['probability'])}**" for s in m["selections"])
+        line = picks.replace(" · ", "\n") if m["id"] == "winner" else f"{m['title']}: {picks}"
+        groups.setdefault(m["group"], []).append(line[:1024])
+
+    # Discord allows 1,024 characters a field and 6,000 in total
+    for group, lines in groups.items():
+        name, chunk = group, ""
+        for line in lines + [None]:
+            if line is not None and len(chunk) + len(line) + 1 <= 1024:
+                chunk = f"{chunk}\n{line}" if chunk else line
+                continue
+            if len(embed) + len(name) + len(chunk) > 5900 or len(embed.fields) == 25:
+                return embed
+            embed.add_field(name=name, value=chunk, inline=False)
+            name, chunk = f"{group} (continued)", line or ""
+    return embed
+
+
+class LobbyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lb:(?P<id>\d+):(?P<action>join|leave|start|bets)"):
+    """Join, decline, start or see the bets on a /play post. Survives bot restarts."""
 
     def __init__(self, lobby_id: int, action: str, stake: int = 0):
         label, style = {
             "join": (f"Join ({stake} seeds)" if stake else "Join", discord.ButtonStyle.success),
             "leave": ("Decline", discord.ButtonStyle.secondary),
             "start": ("Start game", discord.ButtonStyle.primary),
+            "bets": ("Show bets", discord.ButtonStyle.secondary),
         }[action]
         super().__init__(discord.ui.Button(label=label, style=style, custom_id=f"lb:{lobby_id}:{action}"))
         self.lobby_id = lobby_id
@@ -949,6 +983,15 @@ class LobbyButton(discord.ui.DynamicItem[discord.ui.Button], template=r"lb:(?P<i
         return cls(int(match["id"]), match["action"])
 
     async def callback(self, interaction: discord.Interaction):
+        if self.action == "bets":
+            # Only the person who pressed it sees the odds; the post stays as it is
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            status, data = await bot_api("GET", f"/lobbies/{self.lobby_id}")
+            if status != 200:
+                await interaction.followup.send(data.get("error", "Couldn't load the odds. Try again."), ephemeral=True)
+                return
+            await interaction.followup.send(embed=preview_embed(data["lobby"], data["board"]), ephemeral=True)
+            return
         await interaction.response.defer()
         status, data = await bot_api("POST", f"/lobbies/{self.lobby_id}", {
             "username": interaction.user.name,

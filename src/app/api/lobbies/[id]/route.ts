@@ -1,7 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireBot } from "@/lib/bot-auth";
 import { betErrorResponse } from "@/lib/bet-errors";
-import { joinLobby, leaveLobby, setLobbyMessage, startLobby } from "@/lib/lobbies";
+import { joinLobby, leaveLobby, previewLobby, setLobbyMessage, startLobby } from "@/lib/lobbies";
+
+// GET /api/lobbies/:id - The bets and odds a pending game would open with (bot only)
+export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const denied = requireBot(request);
+  if (denied) return denied;
+  try {
+    return NextResponse.json(await previewLobby(Number((await params).id)));
+  } catch (error) {
+    return betErrorResponse(error, "loading the lobby's odds");
+  }
+}
 
 // POST /api/lobbies/:id { username, action: "join" | "leave" | "start" } - Someone pressed a button (bot only)
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {

@@ -7,6 +7,7 @@
  * pot is settled or refunded along with the table (see betting.ts).
  */
 import { identityOf } from "@/lib/analytics";
+import { buildBoard, type Board } from "@/lib/board";
 import {
   BetError,
   DEFAULT_LOCK_MINUTES,
@@ -20,6 +21,7 @@ import {
   type LobbyRow,
   type TableView,
 } from "@/lib/betting";
+import { getAllGames } from "@/lib/db";
 import { loadPlayerDirectory } from "@/lib/players";
 import { housekeeping } from "@/lib/seasons";
 
@@ -223,6 +225,20 @@ export async function leaveLobby(id: number, user: string): Promise<LobbyView> {
     throw new BetError("You're not in this one");
   }
   return lobbyView(id);
+}
+
+/**
+ * The lines this lobby would open with if everyone invited joins. Only a
+ * preview: bets open when the game starts, priced for whoever is in by then.
+ */
+export async function previewLobby(id: number): Promise<{ lobby: LobbyView; board: Board }> {
+  await housekeeping();
+  assertOpen(await lobbyRow(id));
+  const [lobby, games, dir] = await Promise.all([lobbyView(id), getAllGames(), loadPlayerDirectory()]);
+  const names = lobby.players.filter((p) => p.state !== "declined").map((p) => p.name);
+  if (names.length < 2) throw new BetError("There are no odds until a second player joins");
+  if (names.length > MAX_PLAYERS) throw new BetError(`Wingspan seats at most ${MAX_PLAYERS} players`);
+  return { lobby, board: buildBoard(games, dir, names) };
 }
 
 /** Start the game with whoever is in: opens their betting table. */
